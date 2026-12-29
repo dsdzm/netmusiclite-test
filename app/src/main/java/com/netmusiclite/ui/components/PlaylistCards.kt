@@ -62,6 +62,15 @@ fun PlaylistCard(
     action: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    if (com.netmusiclite.data.AppearancePrefs.isM3e) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) {
+                com.netmusiclite.ui.m3e.M3eCollectionCard(pl.name, subtitle, pl.coverUrl, onClick)
+            }
+            action?.invoke()
+        }
+        return
+    }
     StackedCard(
         onClick = onClick,
         navMotionKind = NavMotionKind.Pill,
@@ -80,8 +89,8 @@ fun PlaylistCard(
         }
         action?.invoke()
         Icon(
-            NcmIcons.ChevronRight, null,
-            tint = Color.White.copy(alpha = 0.35f),
+            AppIcons.ChevronRight, null,
+            tint = TextSecondary.copy(alpha = 0.5f),
             modifier = Modifier.size(15.dp),
         )
     }
@@ -100,7 +109,7 @@ fun PlaylistCollectButton(subscribed: Boolean, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            if (subscribed) NcmIcons.Check else NcmIcons.Plus,
+            if (subscribed) AppIcons.Check else AppIcons.Plus,
             contentDescription = if (subscribed) "已收藏" else "收藏歌单",
             tint = if (subscribed) Accent else TextPrimary,
             modifier = Modifier.size(14.dp),

@@ -3,7 +3,7 @@ package com.netmusiclite.data
 import android.content.Context
 import android.content.SharedPreferences
 
-/** 音质偏好：standard(标准)/exhigh(较高)/lossless(无损，需 VIP——UI 层用 vipExpire 校验后才允许写入) */
+ 
 object QualityPrefs {
     private var prefs: SharedPreferences? = null
 

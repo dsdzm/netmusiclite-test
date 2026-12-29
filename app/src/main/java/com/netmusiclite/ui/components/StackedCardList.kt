@@ -22,18 +22,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import com.netmusiclite.ui.m3e.AdaptiveLazyColumn as LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -44,6 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -60,6 +63,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -90,36 +94,18 @@ import com.netmusiclite.ui.theme.TextTertiary
 import com.netmusiclite.ui.nav.NavMotionKind
 import com.netmusiclite.ui.nav.TransitionCoordinator
 
-/**
- * ColorOS 手表设置页风格的「卡片堆叠」列表：
- * - 胶囊圆角卡片（30dp 圆角 / 62dp 高 / 8dp 间距）通宽铺满（左右出血到圆屏边缘）
- * - contentPadding 上下留 (视口高 - 卡高)/2，首尾卡片也能滚动到正中
- * - rememberSnapFlingBehavior：滚动停止时中央卡片吸附居中，
- *   上/下相邻卡片在圆屏边缘被自然裁切只露出局部（peek 效果）
- * - 表冠滚动（rotaryList）：转冠平滑滚动（2026-09-04 真机要求取消表冠自动吸附，
-
- */
-
 val STACKED_VIEWPORT = 233.dp
 
-/**
- * 边缘回弹动画：**固定 320ms 的过冲收束**。
- *
- * ⚠ 不要换成弹簧。最初用的是 `spring(dampingRatio = 0.40f, stiffness = 320f)`：
- *   ω = √320 ≈ 18 rad/s，衰减包络 e^(−ζωt) 要 0.6~0.7 秒才收敛 ——
- *   用户真机反馈「滑动完成不是立刻回弹而是延时一秒左右才回弹」，
- *   **那不是触发延迟，是低阻尼弹簧本身在慢慢晃**。
- *   tween 的时长硬性封顶在 320ms；BackOut 缓动同样给到「冲过原位一点点再收回」的回弹观感。
- */
 private val EDGE_REBOUND = tween<Float>(320, easing = CubicBezierEasing(0.30f, 1.42f, 0.52f, 1f))
 
-/**
- * 「边缘下沉」效果：以屏幕横向中线为准，卡片中心离中线越远越下沉——
- * 缩小（最多 -12%）+ 变暗（alpha 最低 0.64）+ 层级压低（translationZ 最低 0），
- * 中央卡片浮起突出。smoothstep 缓动；graphicsLayer 延迟读取位置，滚动中无重组开销。
- */
+internal fun cardEdgeProgress(distance: Float): Float {
+    val edge = ((distance - 0.32f) / 0.68f).coerceIn(0f, 1f)
+    return edge * edge * (3f - 2f * edge)
+}
+
 @Composable
 fun Modifier.sinkFromCenter(): Modifier {
+    if (com.netmusiclite.data.AppearancePrefs.isM3e || com.netmusiclite.data.AppearancePrefs.lowPerformanceMode) return this
     val density = LocalDensity.current
     val half = with(density) { (STACKED_VIEWPORT / 2).toPx() }
     var centerY by remember { mutableFloatStateOf(half) }
@@ -129,11 +115,10 @@ fun Modifier.sinkFromCenter(): Modifier {
         }
         .graphicsLayer {
             val t = kotlin.math.abs((centerY - half) / half).coerceIn(0f, 1f)
-            val eased = t * t * (3f - 2f * t)
-            val sc = 1f - 0.12f * eased
-            scaleX = sc
-            scaleY = sc
-            alpha = 1f - 0.36f * eased
+            val eased = cardEdgeProgress(t)
+            scaleX = 1f - 0.12f * eased
+            scaleY = scaleX
+            alpha = 1f - 0.18f * eased
         }
 }
 
@@ -141,7 +126,9 @@ fun Modifier.sinkFromCenter(): Modifier {
 @Composable
 fun StackedCardList(
     modifier: Modifier = Modifier,
-    state: LazyListState = rememberLazyListState(),
+    
+    //   离开时的真实位置起画，不再先闪一帧列表顶部（见 rememberRememberedLazyListState）。
+    state: LazyListState = rememberRememberedLazyListState(),
     title: String? = null,
     titleSubtitle: String? = null,
     cardHeight: Dp = 62.dp,
@@ -149,17 +136,30 @@ fun StackedCardList(
     viewportHeight: Dp = STACKED_VIEWPORT,
     progressTotal: Int = -1,
     progressOverride: Float? = null,
-    /** 卡片左右各收窄的像素（圆屏边缘出血微调；按用户口径直译 px，内部转 dp） */
+     
     horizontalInsetPx: Int = 0,
+    
+
+    rememberViewport: Boolean = true,
+    topPadding: Dp? = null,
     content: LazyListScope.() -> Unit,
 ) {
+    if (com.netmusiclite.data.AppearancePrefs.isM3e) {
+        com.netmusiclite.ui.m3e.M3eList(
+            title = title, modifier = modifier, state = state,
+            rememberViewport = rememberViewport, content = content,
+        )
+        return
+    }
     // 上下各留 (视口 - 卡高)/2：首尾卡片也能滚动到正中
     val centerPad = (viewportHeight - cardHeight) / 2
     val insetDp = with(LocalDensity.current) { horizontalInsetPx.toFloat().toDp() }
-    // 2026-10-01：标题胶囊整体缩小 10% + 上移 10 像素（用户口径为物理像素，按 density 折算）
+    
     val titleLiftDp = with(LocalDensity.current) { 10f.toDp() }
     // 卡片横向宽度：收窄 10% 后按用户要求加宽 6% → 净宽 95.4% 屏宽（每边收窄 2.3%）
-    val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    // ⚠ 用 screenWidthUiDp（UI 坐标系屏宽）：密度被 AppTheme 等比缩放后，
+    //   LocalConfiguration.screenWidthDp 不再等于屏宽，收窄量会算错（见 Common.kt 注释）
+    val screenWidthDp = screenWidthUiDp().value
     val widthShrink = (screenWidthDp * 0.023f).dp
 
     // 零分配进度估算：只用 snapshot int（index+offset），滚动中不产生 layoutInfo 分配，避免 GC 抖动
@@ -169,22 +169,22 @@ fun StackedCardList(
         derivedStateOf {
             if (progressTotal <= 1) 0.15f
             else {
-                val idx = state.firstVisibleItemIndex +
-                    (state.firstVisibleItemScrollOffset / pitchPx).coerceAtMost(1f)
+                val idx = com.netmusiclite.ui.m3e.listFirstIndex(state) +
+                    (com.netmusiclite.ui.m3e.listFirstOffset(state) / pitchPx).coerceAtMost(1f)
                 ((idx - 0.5f) / (progressTotal - 1)).coerceIn(0.15f, 1f)
             }
         }
     }
 
-    // ★ 2026-10-01：列表**顶端/底端双向**非线性回弹（用户要求「列表滑到最下方加非线性回弹」，
+    
     //   试机后补充「顶端也要」）。滚到头后继续同向拖拽，内容按橡胶带阻尼继续位移
     //   （越拉越沉，非线性渐近上限），松手用带过冲的弹簧弹回。
     //   真机录屏里轻舟的列表只有单调减速停止、**没有**触底回弹，所以这是按用户要求新增的效果。
     //
     //   符号约定：sinkPx > 0 = 内容被向下拉（顶端越界）；< 0 = 内容被向上推（底端越界）。
-    //   【2026-10-01 二次修正】松手回弹原来只挂在 onPostFling 上，而 onPostFling 是嵌套滚动的
+    
     //   **post** 阶段、必须等 LazyColumn 自己的 fling 动画彻底跑完才回调。
-    //   【2026-10-01 三次修正】真机仍报「用力滑到最顶/最底，回弹迟一秒」——根因不在触发时机，
+    
     //   而在 onPostScroll 撞边时把整段越界量 `return Offset(0f, available.y)` 标成已消费：
     //   LazyColumn 内建 fling 的默认实现只要发现「本帧 delta 没被消费完」就立刻取消动画，
     //   我们把账全认了，它就以为还没到边，惯性继续按 spline 衰减空跑约 1 秒 —— 下沉早已
@@ -195,13 +195,11 @@ fun StackedCardList(
     val sinkPx = remember { mutableFloatStateOf(0f) }
     val scope = rememberCoroutineScope()
     var reboundJob by remember { mutableStateOf<Job?>(null) }
-    /** 手指是否仍按在屏幕上（由下面 pointerInput 维护） */
+     
     val fingerDown = remember { mutableStateOf(false) }
 
-    /**
-     * 立即回弹（所有触发路径统一走这里，收敛到唯一一个 animator）：
-     * 取消上一段回弹后从当前值重新起跳，重复调用收敛到 0，无害。
-     */
+    
+
     val rebound: () -> Unit = {
         reboundJob?.cancel()
         if (sinkPx.floatValue != 0f) {
@@ -222,6 +220,7 @@ fun StackedCardList(
                 available: Offset,
                 source: NestedScrollSource,
             ): Offset {
+                if (com.netmusiclite.data.AppearancePrefs.lowPerformanceMode) return Offset.Zero
                 val cur = sinkPx.floatValue
                 // 阻尼：跟手系数随已越界量线性衰减到 0 ⇒ 位移呈 1-exp 型渐近饱和
                 val grip = 0.62f * (1f - abs(cur) / bounceMaxPx)
@@ -230,7 +229,7 @@ fun StackedCardList(
                     sinkPx.floatValue = (cur + available.y * grip).coerceIn(-bounceMaxPx, 0f)
                     // 惯性撞边（手指已离开）→ 当帧即弹（fling 也已在返回 Zero 后被取消）
                     if (!fingerDown.value) rebound()
-                    // ★ 关键：不认账（返回 Zero）。认了整段账，LazyColumn 的 fling 就以为
+                    
                     //   还没到边、继续空跑约 1 秒 —— 这正是「回弹迟一秒」的根因。
                     return Offset.Zero
                 }
@@ -284,10 +283,14 @@ fun StackedCardList(
             state = state,
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { translationY = sinkPx.floatValue },
-            contentPadding = PaddingValues(horizontal = insetDp + widthShrink, vertical = centerPad),
+                .graphicsLayer { translationY = kotlin.math.round(sinkPx.floatValue) },
+            contentPadding = PaddingValues(
+                start = insetDp + widthShrink, end = insetDp + widthShrink,
+                top = topPadding ?: centerPad, bottom = centerPad,
+            ),
             verticalArrangement = Arrangement.spacedBy(cardSpacing),
             horizontalAlignment = Alignment.CenterHorizontally,
+            rememberViewport = rememberViewport,
         ) {
             content()
         }
@@ -299,7 +302,7 @@ fun StackedCardList(
                     .align(Alignment.TopCenter)
                     .padding(top = 20.dp - titleLiftDp)
                     .clip(RoundedCornerShape(50))
-                    // ★ 2026-10-01：顶部悬浮标题胶囊。浅色主题下黑胶囊配 TextPrimary（深字）
+                    
                     //   会彻底糊死，必须反向量标定为 72% 白底。
                     .background(
                         if (com.netmusiclite.ui.theme.isLightTheme)
@@ -324,7 +327,7 @@ fun StackedCardList(
     }
 }
 
-/** 列表筛选胶囊：点击就地展开输入框并拉起输入法（无二级弹窗），输入即过滤；× 清空并收起 */
+ 
 @Composable
 fun ListFilterCard(query: String, onQuery: (String) -> Unit, modifier: Modifier = Modifier) {
     var editing by remember { mutableStateOf(false) }
@@ -333,7 +336,7 @@ fun ListFilterCard(query: String, onQuery: (String) -> Unit, modifier: Modifier 
 
     if (!editing) {
         StackedCard(modifier = modifier, onClick = { editing = true }, height = 46.dp) {
-            Icon(NcmIcons.Search, null, tint = TextSecondary, modifier = Modifier.size(16.dp))
+            Icon(AppIcons.Search, null, tint = TextSecondary, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(8.dp))
             Text(
                 if (query.isEmpty()) "搜索歌曲 / 艺人" else query,
@@ -341,20 +344,26 @@ fun ListFilterCard(query: String, onQuery: (String) -> Unit, modifier: Modifier 
                 maxLines = 1, modifier = Modifier.weight(1f),
             )
             if (query.isNotEmpty()) {
-                Icon(
-                    NcmIcons.Close, "清除", tint = TextSecondary,
-                    modifier = Modifier
-                        .size(16.dp)
+                // 命中区 32dp：外层整卡点击=进入编辑，× 命中区太小会串成「进入编辑」。
+                Box(
+                    Modifier
+                        .size(32.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) { onQuery("") },
-                )
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        AppIcons.Close, "清除", tint = TextSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
         }
     } else {
         StackedCard(modifier = modifier, height = 46.dp) {
-            Icon(NcmIcons.Search, null, tint = TextSecondary, modifier = Modifier.size(16.dp))
+            Icon(AppIcons.Search, null, tint = TextSecondary, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(8.dp))
             BasicTextField(
                 value = query,
@@ -367,11 +376,20 @@ fun ListFilterCard(query: String, onQuery: (String) -> Unit, modifier: Modifier 
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(focusRequester),
+                
+                decorationBox = { inner ->
+                    Box {
+                        if (query.isEmpty()) {
+                            Text("搜点什么", fontSize = 11.sp, color = TextSecondary)
+                        }
+                        inner()
+                    }
+                },
             )
-            Icon(
-                NcmIcons.Close, "收起", tint = TextSecondary,
-                modifier = Modifier
-                    .size(16.dp)
+            // 收起键同样给 32dp 命中区，避免指尖偏一点落到输入框里。
+            Box(
+                Modifier
+                    .size(32.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -379,7 +397,13 @@ fun ListFilterCard(query: String, onQuery: (String) -> Unit, modifier: Modifier 
                         keyboard?.hide()
                         editing = false
                     },
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    AppIcons.Close, "收起", tint = TextSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
         LaunchedEffect(Unit) {
             focusRequester.requestFocus()
@@ -388,10 +412,6 @@ fun ListFilterCard(query: String, onQuery: (String) -> Unit, modifier: Modifier 
     }
 }
 
-/**
- * 堆叠卡片通用样式：30dp 圆角 + 玻璃材质 + 通宽 + 62dp 高（可参数化）+ 按压缩放。
- * content 为横向排布的行内容（RowScope）。onLongClick 用于进入多选模式。
- */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun StackedCard(
@@ -402,56 +422,82 @@ fun StackedCard(
     height: Dp = 62.dp,
     cornerRadius: Dp = 30.dp,
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp),
+    containerColor: Color? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
+    if (com.netmusiclite.data.AppearancePrefs.isM3e) {
+        com.netmusiclite.ui.m3e.M3eRowCard(modifier, onClick, onLongClick, height, contentPadding, content)
+        return
+    }
+
     val shape = RoundedCornerShape(cornerRadius)
     val src = remember { MutableInteractionSource() }
     val coordinates = remember { mutableStateOf<LayoutCoordinates?>(null) }
-    val pressed by src.collectIsPressedAsState()
+    val pressed = !com.netmusiclite.data.AppearancePrefs.lowPerformanceMode && src.collectIsPressedAsState().value
     val s by animateFloatAsState(
         targetValue = PressMotion.targetScale(pressed),
         animationSpec = PressMotion.spec(pressed),
         label = "stackedCard",
     )
-    Row(
-        modifier = modifier
-            .onGloballyPositioned { coordinates.value = it }
-            .fillMaxWidth()
-            .height(height)
-            .sinkFromCenter()
-            .graphicsLayer {
-                // 按压缩放走图层属性延迟读取：动画期间零重组（W5 流畅度）
-                scaleX = s
-                scaleY = s
-            }
-            .clip(shape)
-            .frostedGlass(shape)
-            .glassEdgeHighlight(shape)
-            .then(
-                when {
-                    onClick != null && onLongClick != null ->
-                        Modifier.combinedClickable(
-                            interactionSource = src, indication = null,
-                            onClick = {
+    
+    //   Compose 的 Text 默认 includeFontPadding = true，行盒按字体 top/bottom 撑（≈ 上 1.06em、
+    //   下 0.32em），而中文字形是坐基线的（墨迹只占 0.88em）⇒ 行盒顶到字顶只差 ≈0.18em，
+    //   字底到行盒底却有 ≈0.32em。卡片垂直居中的是这个**行盒**，不是字形，
+    //   于是 14sp 标题看起来上紧下松约 2dp、9~11sp 约 1dp，单行卡最明显。
+    //   修法：卡片内部统一关掉 font padding，行盒收紧到 ascent/descent，上下留白回到对称
+    //   （残留偏差 < 1dp，肉眼不可辨）。
+    //   ⚠ 只包在卡片内部：StackedIconCard / StackedSongCard / ListFilterCard 的文本都在
+    //     StackedCard 的 content 里，自动继承；评论正文、歌词这类多行文本的行距一律不动。
+    CompositionLocalProvider(
+        LocalTextStyle provides LocalTextStyle.current.copy(
+            platformStyle = PlatformTextStyle(includeFontPadding = false),
+        ),
+    ) {
+        Row(
+            modifier = modifier
+                .onGloballyPositioned { coordinates.value = it }
+                .fillMaxWidth()
+                
+                //   固定 height 在系统字体放大 / 中文字体行盒偏大时会把第二行裁掉一半。
+                //   改 heightIn(min = height)：正常字号下高度不变，内容更高时让卡片跟着长高。
+                .heightIn(min = height)
+                .sinkFromCenter()
+                .graphicsLayer {
+                    // 按压缩放走图层属性延迟读取：动画期间零重组（W5 流畅度）
+                    scaleX = PressMotion.stretchX(s)
+                    scaleY = PressMotion.stretchY(s)
+                }
+                .clip(shape)
+                .then(
+                    if (containerColor == null) Modifier.frostedGlass(shape).glassEdgeHighlight(shape)
+                    else Modifier.background(containerColor)
+                )
+                .then(
+                    when {
+                        onClick != null && onLongClick != null ->
+                            Modifier.combinedClickable(
+                                interactionSource = src, indication = null,
+                                onClick = {
+                                    if (navMotionKind == null) onClick()
+                                    else TransitionCoordinator.withSource(navMotionKind, coordinates.value, onClick)
+                                },
+                                onLongClick = onLongClick,
+                            )
+                        onClick != null ->
+                            Modifier.clickable(interactionSource = src, indication = null) {
                                 if (navMotionKind == null) onClick()
                                 else TransitionCoordinator.withSource(navMotionKind, coordinates.value, onClick)
-                            },
-                            onLongClick = onLongClick,
-                        )
-                    onClick != null ->
-                        Modifier.clickable(interactionSource = src, indication = null) {
-                            if (navMotionKind == null) onClick()
-                            else TransitionCoordinator.withSource(navMotionKind, coordinates.value, onClick)
-                        }
-                    else -> Modifier
-                }
-            )
-            .padding(contentPadding),
-        verticalAlignment = Alignment.CenterVertically,
-    ) { content() }
+                            }
+                        else -> Modifier
+                    }
+                )
+                .padding(contentPadding),
+            verticalAlignment = Alignment.CenterVertically,
+        ) { content() }
+    }
 }
 
-/** 堆叠图标卡：左圆底图标 + 标题（可选副标题），对应原 CapsuleCard 视觉 */
+ 
 @Composable
 fun StackedIconCard(
     title: String,
@@ -462,32 +508,39 @@ fun StackedIconCard(
     iconBg: Color = SurfaceStrong,
     height: Dp = 62.dp,
     navMotionKind: NavMotionKind? = null,
+    containerColor: Color? = null,
     onClick: () -> Unit = {},
 ) {
-    StackedCard(modifier = modifier, onClick = onClick, navMotionKind = navMotionKind, height = height) {
+    if (com.netmusiclite.data.AppearancePrefs.isM3e) {
+        com.netmusiclite.ui.m3e.M3eIconCard(title, icon, subtitle, modifier, containerColor, onClick)
+        return
+    }
+
+    val ink = containerColor?.let { com.netmusiclite.ui.theme.onColorFor(it) }
+    StackedCard(modifier = modifier, onClick = onClick, navMotionKind = navMotionKind, height = height, containerColor = containerColor) {
         Box(
             Modifier
                 .size(34.dp)
                 .clip(CircleShape)
-                .background(iconBg),
+                .background(ink?.copy(alpha = 0.08f) ?: iconBg),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, contentDescription = title, tint = iconTint, modifier = Modifier.size(19.dp))
+            Icon(icon, contentDescription = title, tint = ink ?: iconTint, modifier = Modifier.size(19.dp))
         }
         Spacer(Modifier.width(11.dp))
-        Column {
+        // weight(1f)：文字区吃满剩余宽度，长标题走省略号而不是顶出卡片被圆角裁掉
+        Column(Modifier.weight(1f)) {
             Text(
                 title, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = ink ?: TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             if (subtitle != null) {
-                Text(subtitle, fontSize = 10.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, fontSize = 10.sp, color = ink ?: TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
 }
 
-/** 堆叠歌曲卡：封面 + 标题/艺人 + 时长，行高默认 56dp（比入口卡略矮）；支持多选模式（选中圆圈替换时长） */
 @Composable
 fun StackedSongCard(
     song: Song,
@@ -498,57 +551,79 @@ fun StackedSongCard(
     selectMode: Boolean = false,
     selected: Boolean = false,
     onLongClick: (() -> Unit)? = null,
-    /** 跨语言搜索命中别名时展示的译名（见 [SongRow] 的同名参数） */
+     
     aliasHint: String? = null,
+     
+    revealPlayNext: Boolean = true,
+    containerColor: Color? = null,
 ) {
-    StackedCard(
+    if (com.netmusiclite.data.AppearancePrefs.isM3e) {
+        com.netmusiclite.ui.m3e.M3eSongCard(
+            song, onClick, modifier, isCurrent, onLongClick, selectMode, selected, aliasHint,
+            revealPlayNext = revealPlayNext,
+        )
+        return
+    }
+
+    val ink = containerColor?.let { com.netmusiclite.ui.theme.onColorFor(it) }
+    val secondary = ink?.copy(alpha = .70f) ?: TextSecondary
+    val accent = containerColor?.let { com.netmusiclite.ui.theme.ensureContrast(com.netmusiclite.ui.theme.Accent, it, minContrast = 4.5f) }
+        ?: com.netmusiclite.ui.theme.Accent
+    SongPlayNextReveal(
         modifier = modifier,
-        onClick = onClick,
-        onLongClick = onLongClick,
-        height = height,
-        contentPadding = PaddingValues(horizontal = 13.dp),
-    ) {
-        Box {
-            SongCover(song, 38.dp, shape = RoundedCornerShape(8.dp))
-            if (isCurrent) {
-                Box(
-                    Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black.copy(alpha = 0.45f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    // 固定白：这层是压在封面图（黑 45%）上的播放标识，
-                    // 与主题文字色无关 —— 浅色主题下 TextPrimary 是深色，会看不见
-                    Icon(NcmIcons.Play, null, tint = Color.White, modifier = Modifier.size(15.dp))
+        enabled = revealPlayNext && !selectMode && song.available != false,
+        onAddNext = { com.netmusiclite.data.PlayerEngine.playNextInQueue(song) },
+    ) { cardModifier ->
+        StackedCard(
+            modifier = cardModifier.alpha(if (song.available == false) .4f else 1f),
+            onClick = { if (song.available != false || selectMode) onClick() },
+            onLongClick = onLongClick,
+            height = height,
+            containerColor = containerColor,
+            contentPadding = PaddingValues(horizontal = 13.dp),
+        ) {
+            Box {
+                SongCover(song, 38.dp, shape = RoundedCornerShape(8.dp))
+                if (isCurrent) {
+                    Box(
+                        Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.45f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // 固定白：这层是压在封面图（黑 45%）上的播放标识，
+                        // 与主题文字色无关 —— 浅色主题下 TextPrimary 是深色，会看不见
+                        Icon(AppIcons.Play, null, tint = Color.White, modifier = Modifier.size(15.dp))
+                    }
                 }
             }
-        }
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                song.title, fontSize = 12.sp,
-                color = if (isCurrent) com.netmusiclite.ui.theme.Accent else TextPrimary,
-                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            Text(songSubtitle(song, aliasHint), fontSize = 9.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        if (selectMode) {
-            Spacer(Modifier.width(8.dp))
-            Box(
-                Modifier
-                    .size(19.dp)
-                    .clip(CircleShape)
-                    .border(1.5.dp, if (selected) com.netmusiclite.ui.theme.Accent else TextTertiary, CircleShape)
-                    .background(if (selected) com.netmusiclite.ui.theme.Accent else Color.Transparent),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (selected) Icon(NcmIcons.Check, null, tint = com.netmusiclite.ui.theme.OnAccent, modifier = Modifier.size(12.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    song.title, fontSize = 12.sp,
+                    color = if (isCurrent) accent else ink ?: TextPrimary,
+                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Text(songSubtitle(song, aliasHint), fontSize = 9.sp, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-        } else {
-            Spacer(Modifier.width(6.dp))
-            Text(formatMs(song.durationMs.toLong()), fontSize = 9.sp, color = TextTertiary)
+            if (selectMode) {
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier
+                        .size(19.dp)
+                        .clip(CircleShape)
+                        .border(1.5.dp, if (selected) com.netmusiclite.ui.theme.Accent else TextTertiary, CircleShape)
+                        .background(if (selected) com.netmusiclite.ui.theme.Accent else Color.Transparent),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) Icon(AppIcons.Check, null, tint = com.netmusiclite.ui.theme.OnAccent, modifier = Modifier.size(12.dp))
+                }
+            } else {
+                Spacer(Modifier.width(6.dp))
+                Text(formatMs(song.durationMs.toLong()), fontSize = 9.sp, color = ink?.copy(alpha = .62f) ?: TextTertiary)
+            }
         }
     }
 }

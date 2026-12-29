@@ -1,8 +1,14 @@
 package com.netmusiclite.ui.screens.search
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
+import com.netmusiclite.ui.components.rememberMusicListState
+import com.netmusiclite.ui.components.rememberListValue
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.netmusiclite.ui.nav.LocalClassicIsPreviewLayer
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,9 +20,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
+import com.netmusiclite.ui.m3e.AdaptiveLazyColumn as LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,8 +35,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -39,61 +42,54 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.navigation.NavHostController
-import com.netmusiclite.data.AlbumItem
 import com.netmusiclite.data.DownloadStore
-import com.netmusiclite.data.ListenSession
-import com.netmusiclite.data.NcmApi
+import com.netmusiclite.data.MusicGateway
+import com.netmusiclite.data.PageCache
 import com.netmusiclite.data.PlayerEngine
 import com.netmusiclite.data.Song
 import com.netmusiclite.ui.components.AlbumCardRow
-import com.netmusiclite.ui.components.BlurHeader
+import com.netmusiclite.ui.components.ArtistHeader
+import com.netmusiclite.ui.components.FadingCover
+import com.netmusiclite.ui.components.WatchLoading
 import com.netmusiclite.ui.components.CenterHint
 import com.netmusiclite.ui.components.CircleSvgButton
 import com.netmusiclite.ui.components.CircleSvgButtonFilled
 import com.netmusiclite.ui.components.CircularSideProgress
 import com.netmusiclite.ui.components.DownloadSelectionBar
-import com.netmusiclite.ui.components.NcmIcons
+import com.netmusiclite.ui.components.AppIcons
 import com.netmusiclite.ui.components.SongRow
 import com.netmusiclite.ui.components.sinkFromCenter
 import com.netmusiclite.ui.components.rotaryList
 import com.netmusiclite.ui.components.estimateProgress
-import com.netmusiclite.ui.components.formatCount
-import com.netmusiclite.ui.nav.NAV_MS
-import com.netmusiclite.ui.nav.NavGlide
 import com.netmusiclite.ui.nav.Routes
 import com.netmusiclite.ui.nav.NavMotionKind
 import com.netmusiclite.ui.nav.NavMotionSpec
 import com.netmusiclite.ui.nav.navigateWithMotion
 import com.netmusiclite.ui.theme.Accent
-import com.netmusiclite.ui.theme.Bg
 import com.netmusiclite.ui.theme.screenBg
 import com.netmusiclite.ui.theme.TextPrimary
 import com.netmusiclite.ui.theme.TextSecondary
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
-/**
- * 艺人页：
- * - 头图裁满 + 高斯模糊 + 渐变到主题底色，中央圆形头像
- * - 检测到乐迷团一起听 → 「关注 + 加入一起听」对称 SVG 按钮（无文字）
- * - 歌曲（热度排序，普通列表，长按多选 → 顶部下载）/ 专辑（发布时间卡片）双 Tab
- * - ★ 2026-10-01：歌曲列表**左划**切到专辑 Tab（滑动转场），点 Tab 文字则是缩放转场
- */
 @Composable
 fun ArtistScreen(
     nav: NavHostController,
     artistId: Long,
 ) {
-    var artist by remember { mutableStateOf<NcmApi.ArtistPage?>(null) }
-    var albums by remember { mutableStateOf<List<AlbumItem>>(emptyList()) }
-    var tab by remember { mutableStateOf(0) }
-    var following by remember { mutableStateOf(false) }
+    val cached = remember(artistId) { PageCache.cachedArtistBundle(artistId) }
+    var artist by remember { mutableStateOf(cached?.first) }
+    var loading by remember(artistId) { mutableStateOf(cached == null) }
+    var albums by remember { mutableStateOf(cached?.second.orEmpty()) }
+    var tab by rememberListValue("artist_tab", 0)
+    var following by remember { mutableStateOf(cached?.third ?: false) }
+    val preview = LocalClassicIsPreviewLayer.current
+    val pages = viewModel<ArtistPages>()
     var toast by remember { mutableStateOf<String?>(null) }
     val selected = remember { mutableStateMapOf<Long, Song>() }
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val listState = rememberMusicListState()
 
-    // ★ 2026-10-01 晚（用户要求）：**去掉**歌曲 ⇄ 专辑的切换过渡动画，并**移除**
+    
     //   「歌曲列表左划切到专辑」的手势（AppNav 里挂的 onSwipeLeft 一并拿掉）。
     //   现在点「歌曲 / 专辑」文字就是原地直接换内容：没有位移、没有缩放、没有淡入淡出。
     fun switchTab(target: Int) {
@@ -101,17 +97,55 @@ fun ArtistScreen(
     }
 
     LaunchedEffect(artistId) {
-        artist = NcmApi.artistHot(artistId)
-        albums = NcmApi.artistAlbums(artistId)
-        // 关注红心回读真实状态（此前固定 false，已关注的艺人也显示未关注）
-        following = NcmApi.artistFollowed(artistId)
+        if (preview || cached != null) return@LaunchedEffect
+        // 走 PageCache：进过一次的艺人页吃会话缓存 —— 从专辑详情返回时不重拉、列表不闪
+        // 「加载中/暂无专辑」（与专辑详情/歌单详情同款缓存策略）。关注态一并缓存，
+        // 页内点关注/取消时由 setArtistFollowing 写穿（见下），返回不会闪旧值。
+        PageCache.artistBundle(artistId)?.let { (p, al, f) ->
+            artist = p
+            albums = al
+            following = f
+        }
+        loading = false
+    }
+    if (loading) {
+        WatchLoading(Modifier.fillMaxSize())
+        return
     }
 
-    val songs = artist?.songs ?: emptyList()
-    // 乐迷团入口：只要艺人加载成功就提供。
-    // ★ 旧条件是「artist != null && songs.isNotEmpty()」——「有没有热度歌曲」与「有没有乐迷团」
-    //   本无关系，导致热歌加载失败/为空时入口整块消失（2026-09-12 扫描报告 #2）。现改为仅看艺人。
-    val hasFanGroup = artist != null
+    var newest by rememberListValue("artist_newest", false)
+    val first = if (newest) null else artist?.firstPage
+    // 分页结果随艺人导航条目保留。仅恢复偏移会被第一页的长度截断。
+    val saved = remember(artistId, newest) { pages.snapshot?.takeIf { it.newest == newest } }
+    var songs by remember(artistId, newest) {
+        mutableStateOf(saved?.songs ?: if (newest) emptyList() else artist?.songs.orEmpty().distinctBy { it.id })
+    }
+    var nextPage by remember(artistId, newest) { mutableStateOf(saved?.nextPage ?: if (first == null) 0 else 1) }
+    var hasMore by remember(artistId, newest) { mutableStateOf(saved?.hasMore ?: first?.more ?: true) }
+    var failed by remember(artistId, newest) { mutableStateOf(false) }
+    var requestPage by remember(artistId, newest) { mutableStateOf(nextPage == 0) }
+    if (!preview) androidx.compose.runtime.SideEffect {
+        pages.snapshot = ArtistPages.Snapshot(newest, songs, nextPage, hasMore)
+    }
+    LaunchedEffect(artistId, newest, requestPage) {
+        if (preview || !requestPage) return@LaunchedEffect
+        val page = try {
+            MusicGateway.artistSongPage(artistId, newest, nextPage)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) { null }
+        if (page == null) {
+            failed = true
+        } else {
+            val previous = if (nextPage == 0) emptyList() else songs
+            val merged = (previous + page.songs).distinctBy { it.id }
+            hasMore = page.more && merged.size > previous.size
+            songs = merged
+            nextPage++
+        }
+        requestPage = false
+    }
+    val hasFanGroup = artist != null && !false
     val selectMode = selected.isNotEmpty()
 
     LaunchedEffect(toast) {
@@ -119,47 +153,70 @@ fun ArtistScreen(
     }
 
     Box(Modifier.fillMaxSize().background(screenBg()).rotaryList(listState)) {
+        
+        //   根因：m3e 列表（NativeList）默认横向安全内距 9dp/16dp、顶部取 ScreenScaffold 的
+        //   TimeText 内距，头图 item 被一起收窄 ⇒ 左右各露一条页面底色、顶部还有一道空带。
+        //   edgeToEdge = 列表内容通宽（横向 0 / 顶部 0），头图铺满圆屏到 y=0；
+        //   正文（歌曲行 / 专辑卡 / Tab）自己在下面补 16dp 水平内距，避开圆屏弧区。
+        
+        //   本页**保留 WEAR 形变（堆叠）**；只用 safeKeys 让头图与 Tab 行不参与形变 ——
+        //   它们是不消费 SurfaceTransformation 的复合内容，形变只会压缩它们的占位高度、
+        
+        //   歌曲卡 / 专辑卡是 Material 组件，形变时内容与占位同步缩放，不会互相遮盖。
+        val edgeToEdge = com.netmusiclite.data.AppearancePrefs.isM3e
+        val contentInset = if (edgeToEdge) 16.dp else 0.dp
+        val avatarUrl = artist?.artist?.avatarUrl
+        FadingCover(avatarUrl, listState)
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(bottom = 90.dp),
-            // 2026-10-01 晚：Tab 切换改为原地直接换内容，列表本体不再需要任何转场图层
+            edgeToEdge = edgeToEdge,
+            safeKeys = setOf("header", "tabs", "song_sort", "dl_hint", "songs_next"),
+            
         ) {
             item(key = "header") {
-                BlurHeader(
-                    imageUrl = artist?.artist?.avatarUrl,
-                    title = artist?.artist?.name ?: "加载中…",
-                    subtitle = "${songs.size} 首热度歌曲 · ${albums.size} 张专辑",
+                ArtistHeader(
+                    title = artist?.artist?.name ?: "艺人信息获取失败",
+                    subtitle = "${songs.size} 首歌曲 · ${albums.size} 张专辑",
                     height = 178.dp,
-                    avatarUrl = artist?.artist?.avatarUrl,
+                    avatarUrl = avatarUrl,
                     actions = {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (following) {
-                                CircleSvgButtonFilled(NcmIcons.HeartFill, size = 44.dp) {
+                                CircleSvgButtonFilled(AppIcons.HeartFill, size = 44.dp) {
                                     following = false
+                                    PageCache.setArtistFollowing(artistId, false)
                                     scope.launch {
-                                        // 取消关注结果校验：失败回滚红心并提示（旧版乐观置位，
-                                        // 服务端静默失败时按钮看起来取消了、实际没取消）
-                                        val okUn = runCatching { NcmApi.artistSub(artistId, false) }.getOrDefault(false)
-                                        if (!okUn) { following = true; toast = "取消关注失败，请重试" }
+
+                                        val okUn = runCatching { MusicGateway.artistSub(artistId, false) }.getOrDefault(false)
+                                        if (!okUn) {
+                                            following = true
+                                            PageCache.setArtistFollowing(artistId, true)
+                                            toast = "取消关注失败，请重试"
+                                        }
                                     }
                                 }
                             } else {
-                                CircleSvgButton(NcmIcons.Heart, contentDesc = "关注", size = 44.dp) {
+                                CircleSvgButton(AppIcons.Heart, contentDesc = "关注", size = 44.dp) {
                                     following = true
+                                    PageCache.setArtistFollowing(artistId, true)
                                     scope.launch {
-                                        val okSub = runCatching { NcmApi.artistSub(artistId, true) }.getOrDefault(false)
-                                        if (!okSub) { following = false; toast = "关注失败，请重试" }
+                                        val okSub = runCatching { MusicGateway.artistSub(artistId, true) }.getOrDefault(false)
+                                        if (!okSub) {
+                                            following = false
+                                            PageCache.setArtistFollowing(artistId, false)
+                                            toast = "关注失败，请重试"
+                                        }
                                     }
                                 }
                             }
-                            // 乐迷团入口：进入该艺人的乐迷团看帖子
-                            // （原「加入一起听房」行为已下沉到一起听页，此处不再直接建房/进房）
+
                             if (hasFanGroup) {
                                 CircleSvgButton(
-                                    NcmIcons.Note, contentDesc = "乐迷团", size = 44.dp,
+                                    AppIcons.Note, contentDesc = "乐迷团", size = 44.dp,
                                     container = Accent, tint = com.netmusiclite.ui.theme.OnAccent,
                                     navMotionKind = NavMotionKind.Circle,
                                 ) {
@@ -172,16 +229,18 @@ fun ArtistScreen(
             }
             item(key = "tabs") {
                 Row(
-                    Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 6.dp),
+                    Modifier.fillMaxWidth().sinkFromCenter().padding(top = 12.dp, bottom = 4.dp),
                     horizontalArrangement = Arrangement.Center,
                 ) {
-                    // 2026-10-01 晚：去掉过渡动画 —— 点击即为原地直接切换
                     TabLabel("歌曲", tab == 0) { switchTab(0) }
                     Spacer(Modifier.height(0.dp).padding(horizontal = 14.dp))
                     TabLabel("专辑", tab == 1) { switchTab(1) }
                 }
             }
             if (tab == 0) {
+                item(key = "song_sort") {
+                    SongOrderRow(newest) { newest = !newest }
+                }
                 if (selectMode) {
                     item(key = "dl_hint") {
                         Text(
@@ -193,11 +252,11 @@ fun ArtistScreen(
                     }
                 }
                 itemsIndexed(songs, key = { _, s -> s.id }, contentType = { _, _ -> "song" }) { i, song ->
-                    // 边缘下沉（2026-09-30 用户要求）：与全站卡片列表同一套 sinkFromCenter ——
+                    
                     // 离屏幕横向中线越远的歌曲，缩放越小、越暗（中央一首最大最亮）。
                     // 歌曲行是通宽平铺样式，在行外包一层做图层变换即可；不动 SongRow 本体，
                     // 搜索/历史/歌单等同样用 SongRow 的页面不受影响。
-                    Box(Modifier.sinkFromCenter()) {
+                    Box(Modifier.sinkFromCenter().padding(horizontal = contentInset)) {
                         SongRow(
                             song = song,
                             isCurrent = PlayerEngine.current?.id == song.id,
@@ -217,14 +276,28 @@ fun ArtistScreen(
                         )
                     }
                 }
+                if (hasMore) {
+                    item(key = "songs_next") {
+                        if (failed) {
+                            Text("加载失败，点按重试", color = TextSecondary, fontSize = 11.sp,
+                                modifier = Modifier.fillMaxWidth().clickable { failed = false; requestPage = true }.padding(12.dp),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                        } else {
+                            LaunchedEffect(nextPage, newest) { requestPage = true }
+                            WatchLoading(Modifier.fillMaxWidth().height(46.dp))
+                        }
+                    }
+                } else if (songs.isEmpty()) {
+                    item { CenterHint("暂无歌曲", Modifier.fillMaxWidth().height(100.dp)) }
+                }
             } else {
                 if (albums.isEmpty()) {
                     item { CenterHint("暂无专辑", Modifier.fillMaxWidth().height(160.dp)) }
                 } else {
                     itemsIndexed(albums.sortedByDescending { it.publishTime }, key = { _, a -> a.id }, contentType = { _, _ -> "album" }) { _, album ->
-                        // 与「歌曲」Tab 同一套边缘下沉（2026-09-30 用户要求）：专辑卡离屏幕中线越远
+                        
                         // 越小越淡，中央一张最大最亮。AlbumCardRow 本体不动，只在外面套一层图层变换。
-                        Box(Modifier.sinkFromCenter()) {
+                        Box(Modifier.sinkFromCenter().padding(horizontal = contentInset)) {
                             AlbumCardRow(album) {
                                 nav.navigateWithMotion(
                                     Routes.albumDetail(album.id),
@@ -248,7 +321,8 @@ fun ArtistScreen(
                             selected.clear()
                             return@DownloadSelectionBar
                         }
-                        toast = "开始下载 ${list.size} 首…"
+                        
+                        com.netmusiclite.ui.components.DownloadStartNotice.show(list.size, null)
                         DownloadStore.enqueue(list) { okN, failN, reasons ->
                             toast = when {
                                 failN == 0 -> "已下载 $okN 首，到本地音乐查看"
@@ -265,17 +339,46 @@ fun ArtistScreen(
 
         val artistProgress by remember(tab, songs.size, albums.size) {
             derivedStateOf {
-                val total = (if (tab == 0) songs.size else albums.size) + 1
+                val total = listState.layoutInfo.totalItemsCount
                 estimateProgress(listState, total.coerceAtLeast(2)).coerceIn(0.15f, 1f)
             }
         }
         CircularSideProgress(progress = { artistProgress }, modifier = Modifier.fillMaxSize())
         toast?.let {
             Box(Modifier.align(Alignment.Center)) {
-                Text(it, fontSize = 11.sp, color = Color.White,
+                val shown = com.netmusiclite.data.ReasonCode.decorate(it) ?: it
+                Text(shown, fontSize = 11.sp, color = Color.White,
                     modifier = Modifier.clip(RoundedCornerShape(50)).background(Color(0xCC2B2B33))
                         .padding(horizontal = 16.dp, vertical = 7.dp))
             }
+        }
+    }
+}
+
+@Composable
+private fun SongOrderRow(newest: Boolean, onToggle: () -> Unit) {
+    val labelSize = 11.sp
+    val iconSize = with(LocalDensity.current) { labelSize.toDp() }
+    val ink = TextPrimary
+    Row(
+        modifier = Modifier.fillMaxWidth().sinkFromCenter().padding(end = 20.dp),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        Row(
+            modifier = Modifier.clip(RoundedCornerShape(50))
+                .clickable(onClickLabel = if (newest) "按热度排序" else "按发布时间排序", onClick = onToggle)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Canvas(Modifier.size(iconSize)) {
+                repeat(3) { line ->
+                    val y = size.height * (0.14f + line * 0.36f)
+                    val length = 0.95f - (if (newest) 2 - line else line) * 0.25f
+                    drawLine(ink, Offset(0f, y), Offset(size.width * length, y), 0.9.dp.toPx(), StrokeCap.Round)
+                }
+            }
+            Text(if (newest) "按发布时间" else "按热度", color = ink, fontSize = labelSize, maxLines = 1)
         }
     }
 }
@@ -285,7 +388,7 @@ private fun TabLabel(text: String, active: Boolean, onClick: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             text, fontSize = if (active) 13.sp else 11.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+            fontWeight = FontWeight.Normal,
             color = if (active) TextPrimary else TextSecondary,
             modifier = Modifier
                 .clip(RoundedCornerShape(50))
@@ -293,4 +396,9 @@ private fun TabLabel(text: String, active: Boolean, onClick: () -> Unit) {
                 .padding(horizontal = 14.dp, vertical = 4.dp),
         )
     }
+}
+
+internal class ArtistPages : androidx.lifecycle.ViewModel() {
+    data class Snapshot(val newest: Boolean, val songs: List<Song>, val nextPage: Int, val hasMore: Boolean)
+    var snapshot: Snapshot? = null
 }

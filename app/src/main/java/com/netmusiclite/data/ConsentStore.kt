@@ -6,7 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-/** 首启协议同意标记：同意一次后不再弹出 */
+ 
 object ConsentStore {
     private lateinit var prefs: SharedPreferences
 

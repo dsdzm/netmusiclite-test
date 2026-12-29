@@ -1,8 +1,14 @@
 package com.netmusiclite.ui.screens.comments
 
+import com.netmusiclite.data.AppearancePrefs
+import com.netmusiclite.ui.components.Pressable
+import com.netmusiclite.ui.components.WatchLoading
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,7 +20,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import com.netmusiclite.ui.m3e.AdaptiveLazyColumn as LazyColumn
+import com.netmusiclite.ui.m3e.M3eListMode
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,42 +41,33 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.launch
 import com.netmusiclite.data.CommentItem
-import com.netmusiclite.data.NcmApi
+import com.netmusiclite.data.MusicGateway
 import com.netmusiclite.data.PlayerEngine
 import com.netmusiclite.ui.components.CenterHint
 import com.netmusiclite.ui.components.CoverImage
-import com.netmusiclite.ui.components.NcmIcons
+import com.netmusiclite.ui.components.AppIcons
 import com.netmusiclite.ui.components.rotaryList
 import com.netmusiclite.ui.theme.Accent
+import com.netmusiclite.ui.theme.BgElevated
 import com.netmusiclite.ui.theme.Gold
 import com.netmusiclite.ui.theme.TextPrimary
 import com.netmusiclite.ui.theme.TextSecondary
+import com.netmusiclite.ui.theme.commentAuthorStyle
+import com.netmusiclite.ui.theme.messageBodyStyle
+import com.netmusiclite.ui.theme.replyText
 
-/**
- * 云村评论（2026-10-01 升级）：
- * - 主楼显示「N 个赞 / N 条回复」；点赞走 SVG 心形，乐观更新、失败回滚
- * - 点「N 条回复」就地展开二级回复列表（读他人对这条评论的回复），再点收起；
- *   二级回复同样可点赞
- * - 滚到底自动翻页（offset+20）
- * 数据：NcmApi.commentsByThread / commentReplies / likeComment。
- */
 @Composable
 fun CommentsScreen(nav: NavHostController, songId: Long) {
     val song = PlayerEngine.current ?: com.netmusiclite.data.DownloadStore.songOf(songId)
-    // 歌曲评论 threadId 固定形如 R_SO_4_{songId}（与 NcmApi.comments 同源）
     val threadId = remember(songId) { "R_SO_4_$songId" }
     var hot by remember { mutableStateOf<List<CommentItem>>(emptyList()) }
     var latest by remember { mutableStateOf<List<CommentItem>>(emptyList()) }
@@ -81,21 +79,22 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
-    // ---- 二级回复（2026-10-01）----
-    /** 当前展开回复的主楼评论 id（null = 全部收起） */
+    
+     
     var expandedId by remember { mutableStateOf<Long?>(null) }
     val repliesMap = remember { mutableStateMapOf<Long, List<CommentItem>>() }
     var replyLoading by remember { mutableStateOf(false) }
+    
 
-    // ★ 2026-10-01 六轮（用户口径「评论区回复数量要主动显示」）：
-    //   主评论列表接口不下发 replyCount（实测三种口径都没有），条数只能靠 floor/get 逐条问。
-    //   之前是「展开一次才回填那一条」，其余入口只能一直显示笼统的「回复」。
-    //   现在列表一到位就**主动**逐条补齐：
-    //   - limit=1，只要 data.totalCount，载荷最小；
-    //   - 串行 + 45ms 间隔，避免一次性几十个请求砸到接口；
-    //   - 结果进 replyCounts 缓存（0 也缓存，避免重复问）；
-    //   - 翻页加载出新评论后这个 Effect 会因 latest.size 变化自动续跑，只补没问过的。
-    //   进页面 1~2 秒内各入口就会陆续从「回复」变成「N 条回复」。
+    val replyHasMore = remember { mutableStateMapOf<Long, Boolean>() }
+    val replyCursor = remember { mutableStateMapOf<Long, Long>() }
+    var replyMoreLoadingId by remember { mutableStateOf<Long?>(null) }
+     
+    val replyPageSize = 10
+
+    
+    
+
     val replyCounts = remember { mutableStateMapOf<Long, Int>() }
     LaunchedEffect(songId, hot.size, latest.size) {
         if (failed) return@LaunchedEffect
@@ -104,7 +103,7 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
             if (c.id <= 0L || !seen.add(c.id)) continue
             if (replyCounts.containsKey(c.id)) continue
             val t = runCatching {
-                NcmApi.commentReplies(threadId, c.id, limit = 1).total
+                MusicGateway.commentReplies(threadId, c.id, limit = 1).total
             }.getOrDefault(0)
             replyCounts[c.id] = t
             delay(45)
@@ -112,7 +111,7 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
     }
 
     LaunchedEffect(songId) {
-        val r = NcmApi.comments(songId, 0)
+        val r = MusicGateway.comments(songId, 0)
         if (r == null) failed = true
         else {
             hot = r.first
@@ -131,7 +130,7 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
         loadingMore = true
         scope.launch {
             try {
-                val r = NcmApi.comments(songId, offset)
+                val r = MusicGateway.comments(songId, offset)
                 if (r == null || r.second.isEmpty()) endReached = true
                 else {
                     latest = latest + r.second
@@ -144,7 +143,7 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
         }
     }
 
-    /** 主楼评论点赞 / 取消赞：乐观更新（热评与最新两条列表都改），失败回滚 */
+     
     fun toggleLike(c: CommentItem, isHot: Boolean) {
         if (c.id <= 0L || threadId.isEmpty()) return
         val target = !c.mine
@@ -159,13 +158,13 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
         }
         apply(target)
         scope.launch {
-            val good = runCatching { NcmApi.likeComment(threadId, c.id, target) }.getOrDefault(false)
+            val good = runCatching { MusicGateway.likeComment(threadId, c.id, target) }.getOrDefault(false)
             android.util.Log.i("LTDiag", "comment like id=${c.id} target=$target ok=$good")
             if (!good) apply(!target)
         }
     }
 
-    /** 二级回复点赞（更新 repliesMap 中对应那一项） */
+     
     fun toggleReplyLike(mainId: Long, r: CommentItem) {
         if (r.id <= 0L || threadId.isEmpty()) return
         val target = !r.mine
@@ -180,12 +179,12 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
         }
         apply(target)
         scope.launch {
-            val good = runCatching { NcmApi.likeComment(threadId, r.id, target) }.getOrDefault(false)
+            val good = runCatching { MusicGateway.likeComment(threadId, r.id, target) }.getOrDefault(false)
             if (!good) apply(!target)
         }
     }
 
-    /** 展开 / 收起某条评论的回复；首次展开才拉取 */
+     
     fun toggleReplies(c: CommentItem) {
         if (c.id <= 0L) return
         if (expandedId == c.id) {
@@ -197,9 +196,16 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
         replyLoading = true
         scope.launch {
             try {
-                val r = runCatching { NcmApi.commentReplies(threadId, c.id) }.getOrNull()
+                
+                //   供下面「加载更多回复」继续翻页（旧实现只拉第一页、状态全丢，
+                
+                val r = runCatching {
+                    MusicGateway.commentReplies(threadId, c.id, limit = replyPageSize)
+                }.getOrNull()
                 repliesMap[c.id] = r?.items ?: emptyList()
-                // 主评论列表不下发楼层数（实测），拿 floor/get 的真实 totalCount 回填主楼，
+                replyHasMore[c.id] = r?.hasMore == true
+                replyCursor[c.id] = r?.nextTime ?: 0L
+                
                 // 之后入口就显示准确条数而不是笼统的「回复」
                 val total = r?.total ?: 0
                 if (total > 0) {
@@ -218,9 +224,43 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
         }
     }
 
+    
+
+    fun loadMoreReplies(c: CommentItem) {
+        if (c.id <= 0L) return
+        if (replyMoreLoadingId != null) return          // 同一时刻只翻一个楼，连点会被忽略
+        if (replyHasMore[c.id] != true) return
+        val cursor = replyCursor[c.id] ?: 0L
+        replyMoreLoadingId = c.id
+        scope.launch {
+            try {
+                val r = runCatching {
+                    MusicGateway.commentReplies(threadId, c.id, limit = replyPageSize, time = cursor)
+                }.getOrNull()
+                if (r != null) {
+                    val merged = (repliesMap[c.id].orEmpty() + r.items).distinctBy { it.id }
+                    repliesMap[c.id] = merged
+                    replyHasMore[c.id] = r.hasMore
+                    replyCursor[c.id] = r.nextTime
+                    val total = r.total
+                    if (total > 0) {
+                        replyCounts[c.id] = total
+                        fun patch(list: List<CommentItem>) = list.map {
+                            if (it.id == c.id) it.copy(replyCount = total) else it
+                        }
+                        hot = patch(hot)
+                        latest = patch(latest)
+                    }
+                }
+            } finally {
+                replyMoreLoadingId = null
+            }
+        }
+    }
+
     val endVisible by remember {
         derivedStateOf {
-            val info = listState.layoutInfo
+            val info = com.netmusiclite.ui.m3e.listLayoutInfo(listState)
             info.totalItemsCount > 0 &&
                 (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 2
         }
@@ -234,29 +274,19 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
             .fillMaxSize()
             .rotaryList(listState),
     ) {
-        Box(
-            Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
-        ) {
-            // 悬浮胶囊标题：浮层覆盖列表顶部，胶囊以外全部是评论列表
-            // 2026-10-01：先整体缩小 60%（16sp/22×6dp → 6.4sp/8.8×2.4dp），
-            // 同日二轮按用户口径再放大 20%（→ 7.68sp / 10.56×2.88dp）
-            Text(
-                "评论",
-                fontSize = 7.68.sp, fontWeight = FontWeight.Bold, color = TextPrimary,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    // 跟随主题的弱色块（深色主题→白 13%，浅色主题→黑 13%）
-                    .background(TextPrimary.copy(alpha = 0.13f))
-                    .padding(horizontal = 10.56.dp, vertical = 2.88.dp),
-            )
-        }
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 46.dp, bottom = 10.dp),
+            
+            //   左右 16dp 侧距（m3e 由 NativeList 的对称安全内距固定为 16dp）、顶 20 / 底 10、行距 4dp
+            //   （经典此前是 0 侧距 + 卡外再包 10dp、顶 28 / 底 36、行距 8dp）。
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 10.dp),
+            mode = M3eListMode.COMMENTS,
+            safeKeys = setOf("hot_label", "latest_label", "footer", null),
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp),
         ) {
             if (loading) {
-                item { CenterHint("加载中…", Modifier.fillMaxWidth().height(160.dp)) }
+                item { WatchLoading(Modifier.fillMaxWidth().height(160.dp)) }
             } else if (failed) {
                 item { CenterHint("评论获取失败\n请检查登录态与网络", Modifier.fillMaxWidth().height(160.dp)) }
             } else {
@@ -273,6 +303,9 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
                             replies = repliesMap[c.id].orEmpty(),
                             replyLoading = replyLoading && expandedId == c.id,
                             replyCount = maxOf(replyCounts[c.id] ?: 0, c.replyCount),
+                            replyHasMore = replyHasMore[c.id] == true,
+                            replyMoreLoading = replyMoreLoadingId == c.id,
+                            onLoadMoreReplies = { loadMoreReplies(c) },
                             onLike = { toggleLike(c, true) },
                             onToggleReplies = { toggleReplies(c) },
                             onReplyLike = { r -> toggleReplyLike(c.id, r) },
@@ -291,6 +324,9 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
                         replies = repliesMap[c.id].orEmpty(),
                         replyLoading = replyLoading && expandedId == c.id,
                         replyCount = maxOf(replyCounts[c.id] ?: 0, c.replyCount),
+                        replyHasMore = replyHasMore[c.id] == true,
+                        replyMoreLoading = replyMoreLoadingId == c.id,
+                        onLoadMoreReplies = { loadMoreReplies(c) },
                         onLike = { toggleLike(c, false) },
                         onToggleReplies = { toggleReplies(c) },
                         onReplyLike = { r -> toggleReplyLike(c.id, r) },
@@ -300,12 +336,8 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
                     item { CenterHint("还没有评论", Modifier.fillMaxWidth().height(120.dp)) }
                 }
                 item(key = "footer") {
-                    Text(
-                        when {
-                            loadingMore -> "加载中…"
-                            endReached -> "到底啦"
-                            else -> ""
-                        },
+                    if (loadingMore) WatchLoading(size = 22.dp) else Text(
+                        if (endReached) "到底啦" else "",
                         fontSize = 9.sp, color = TextSecondary,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
@@ -319,154 +351,206 @@ fun CommentsScreen(nav: NavHostController, songId: Long) {
 @Composable
 private fun SectionLabel(text: String) {
     Text(
-        text, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = TextSecondary,
+        text, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TextSecondary,
         modifier = Modifier.padding(horizontal = 22.dp, vertical = 4.dp),
     )
 }
 
-/**
- * 主楼评论：头像 + 昵称 + 时间 + 内容 + 操作行（点赞 / 回复数）+ 可展开的二级回复。
- * 点赞与回复图标全部走 NcmIcons 矢量图（无 emoji）。
- */
 @Composable
-private fun CommentRow(
+internal fun CommentRow(
     c: CommentItem,
     isHot: Boolean,
     expanded: Boolean,
     replies: List<CommentItem>,
     replyLoading: Boolean,
-    /** 主动补齐后的回复数（floor/get 逐条问回来的），接口没下发时由调用方兜底 */
+     
     replyCount: Int,
+     
+    replyHasMore: Boolean,
+     
+    replyMoreLoading: Boolean,
+    onLoadMoreReplies: () -> Unit,
     onLike: () -> Unit,
     onToggleReplies: () -> Unit,
     onReplyLike: (CommentItem) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 5.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            CoverImage(c.avatar, 20.dp, shape = CircleShape)
-            Spacer(Modifier.width(6.dp))
+    
+    //   两套主题共用同一套行样式 —— 卡片 20dp 圆角、13×10 内距、正文 14sp/20sp、操作键无底
+    //   （6×3 内距、图标 12dp）、整卡可点展开 / 收起回复；只有容器材质与色板随主题走：
+    //    · m3e：Wear Card + homeCardSurface()（带列表形变 transformation）；
+    //    · 经典：BgElevated 卡片（与 m3e 卡片观感对齐：深色 ≈ #16161A / 浅色白卡），
+    //      文字 / 图标用经典主题的同一组语义色（TextPrimary / TextSecondary / Accent / Gold）。
+    val primary = TextPrimary
+    val secondary = TextSecondary
+    val accent = Accent
+    val gold = Gold
+    val body: @Composable () -> Unit = {
+        Column(Modifier.fillMaxWidth().copyBodyOnHold(c.content)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CoverImage(c.avatar, 30.dp, shape = CircleShape)
+                Spacer(Modifier.width(6.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(c.user, style = commentAuthorStyle(primary), fontSize = 14.sp, lineHeight = 17.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(c.time, style = messageBodyStyle, fontSize = 10.sp, lineHeight = 13.sp, color = secondary)
+                }
+                if (isHot) {
+                    Text(
+                        "热评", fontSize = 9.sp, color = gold, fontWeight = FontWeight.Normal,
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(gold.copy(alpha = 0.12f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(7.dp))
             Text(
-                c.user, fontSize = 9.sp, color = TextSecondary,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                replyText(c.replyToUser, c.content, accent, commentAuthorStyle(accent)), style = messageBodyStyle,
+                fontSize = 14.sp, color = primary, lineHeight = 20.sp,
             )
-            if (isHot) {
-                Text(
-                    "热评", fontSize = 9.sp, color = Gold, fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .padding(end = 4.dp)
+
+            // 操作行：赞（SVG 心形）+ 回复（SVG 气泡，点开二级）
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier
                         .clip(RoundedCornerShape(50))
-                        .background(Gold.copy(alpha = 0.12f))
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                )
-            }
-            Text(c.time, fontSize = 8.sp, color = TextSecondary)
-        }
-        Spacer(Modifier.height(2.dp))
-        Text(c.content, fontSize = 11.sp, color = TextPrimary, lineHeight = 15.sp)
-
-        // 操作行：赞（SVG 心形）+ 回复（SVG 气泡，点开二级）
-        Spacer(Modifier.height(2.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onLike,
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onLike,
+                        )
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        if (c.mine) AppIcons.HeartFill else AppIcons.Heart,
+                        contentDescription = if (c.mine) "取消赞" else "点赞",
+                        tint = if (c.mine) accent else secondary,
+                        modifier = Modifier.size(12.dp),
                     )
-                    .padding(horizontal = 6.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    if (c.mine) NcmIcons.HeartFill else NcmIcons.Heart,
-                    contentDescription = if (c.mine) "取消赞" else "点赞",
-                    tint = if (c.mine) Accent else TextSecondary,
-                    modifier = Modifier.size(12.dp),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text("${c.liked}", fontSize = 9.sp, color = if (c.mine) Accent else TextSecondary)
-            }
-            // ★ 2026-10-01 二轮：入口**恒显**。服务端 `/v1/resource/comments/{threadId}`
-            //   在实测的三种口径下都**不下发** replyCount / commentCount / showFloorComment
-            //   （node 探针 probe_comment2/floorcount 实证），按 `replyCount > 0` 才给入口
-            //   等于永远进不去二级 —— 这正是用户报的「评论的评论无法看到」的根因。
-            //   现在一律给入口：条数已知显示「N 条回复」，未知显示「回复」；
-            //   展开拉到 floor/get 的真实 totalCount 后会回填，下次即显示准确条数。
-            Spacer(Modifier.width(12.dp))
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onToggleReplies,
-                    )
-                    .padding(horizontal = 6.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    NcmIcons.CommentIc,
-                    contentDescription = "回复",
-                    tint = if (expanded) Accent else TextSecondary,
-                    modifier = Modifier.size(12.dp),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    when {
-                        expanded -> "收起"
-                        // ★ 2026-10-01 六轮：这里改用主动补齐的条数（floor/get 逐条问回来的），
-                        //   不再依赖接口从不下发的 c.replyCount
-                        replyCount > 0 -> "$replyCount 条回复"
-                        else -> "回复"
-                    },
-                    fontSize = 9.sp, color = if (expanded) Accent else TextSecondary,
-                )
-            }
-        }
+                    Spacer(Modifier.width(4.dp))
+                    Text("${c.liked}", fontSize = 11.sp, color = if (c.mine) accent else secondary)
+                }
+                
+                
 
-        // 二级回复列表（就地展开，缩进 + 浅底表示从属关系）
-        if (expanded) {
-            when {
-                replies.isEmpty() && replyLoading -> Text(
-                    "加载回复…", fontSize = 9.sp, color = TextSecondary,
-                    modifier = Modifier.padding(start = 26.dp, top = 4.dp),
-                )
-                replies.isEmpty() -> Text(
-                    "暂无回复", fontSize = 9.sp, color = TextSecondary,
-                    modifier = Modifier.padding(start = 26.dp, top = 4.dp),
-                )
-                else -> Column(Modifier.padding(start = 12.dp, top = 1.dp)) {
-                    replies.forEach { r -> ReplyRow(r) { onReplyLike(r) } }
+                
+
+                Spacer(Modifier.width(12.dp))
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onToggleReplies,
+                        )
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        AppIcons.CommentIc,
+                        contentDescription = "回复",
+                        tint = if (expanded) accent else secondary,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        when {
+                            expanded -> "收起"
+                            
+
+                            replyCount > 0 -> "$replyCount 条回复"
+                            else -> "回复"
+                        },
+                        fontSize = 9.sp, color = if (expanded) accent else secondary,
+                    )
+                }
+            }
+
+            // 二级回复列表（就地展开，缩进 + 浅底表示从属关系）
+            if (expanded) {
+                when {
+                    replies.isEmpty() && replyLoading -> WatchLoading(size = 20.dp)
+                    replies.isEmpty() -> Text(
+                        "暂无回复", fontSize = 9.sp, color = secondary,
+                        modifier = Modifier.padding(start = 26.dp, top = 4.dp),
+                    )
+                    else -> Column(Modifier.padding(start = 12.dp, top = 1.dp)) {
+                        replies.forEach { r -> ReplyRow(r) { onReplyLike(r) } }
+                        
+
+                        if (replyHasMore) {
+                            if (replyMoreLoading) WatchLoading(size = 20.dp) else Text(
+                                "加载更多回复" +
+                                    (replyCount - replies.size).takeIf { it > 0 }?.let { "（还有 $it 条）" }.orEmpty(),
+                                fontSize = 9.sp, color = accent,
+                                modifier = Modifier
+                                    .padding(start = 14.dp, top = 5.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(accent.copy(alpha = 0.10f))
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        enabled = !replyMoreLoading,
+                                        onClick = onLoadMoreReplies,
+                                    )
+                                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
     }
+    if (AppearancePrefs.isM3e) {
+        androidx.wear.compose.material3.Card(
+            onClick = onToggleReplies,
+            colors = androidx.wear.compose.material3.CardDefaults.cardColors(containerColor = com.netmusiclite.ui.m3e.homeCardSurface()),
+            modifier = Modifier.fillMaxWidth(),
+            transformation = com.netmusiclite.ui.m3e.LocalItemTransformation.current,
+            shape = RoundedCornerShape(20.dp),
+            contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
+        ) { body() }
+    } else {
+        Pressable(
+            onClick = onToggleReplies,
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(BgElevated),
+        ) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 10.dp)) { body() }
+        }
+    }
 }
 
-/** 二级回复行：无头像大图，缩进浅底；点赞可点 */
+ 
 @Composable
 private fun ReplyRow(r: CommentItem, onLike: () -> Unit) {
+    val primary = TextPrimary
+    val secondary = TextSecondary
+    val accent = Accent
     Row(
         Modifier
             .fillMaxWidth()
             .padding(top = 4.dp)
             .clip(RoundedCornerShape(8.dp))
             // 回复行弱底：跟随主题（深色主题→白 5%，浅色主题→黑 5%）
-            .background(TextPrimary.copy(alpha = 0.05f))
+            .background(primary.copy(alpha = 0.05f))
+            .copyBodyOnHold(r.content)
             .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        CoverImage(r.avatar, 16.dp, shape = CircleShape)
+        CoverImage(r.avatar, 28.dp, shape = CircleShape)
         Spacer(Modifier.width(6.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    r.user, fontSize = 8.sp, color = TextSecondary,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                Column(Modifier.weight(1f)) {
+                    Text(r.user, style = commentAuthorStyle(primary), fontSize = 13.sp, lineHeight = 16.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(r.time, style = messageBodyStyle, fontSize = 10.sp, lineHeight = 13.sp, color = secondary)
+                }
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(50))
@@ -479,36 +563,33 @@ private fun ReplyRow(r: CommentItem, onLike: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
-                        if (r.mine) NcmIcons.HeartFill else NcmIcons.Heart,
+                        if (r.mine) AppIcons.HeartFill else AppIcons.Heart,
                         contentDescription = if (r.mine) "取消赞" else "点赞",
-                        tint = if (r.mine) Accent else TextSecondary,
+                        tint = if (r.mine) accent else secondary,
                         modifier = Modifier.size(10.dp),
                     )
                     if (r.liked > 0) {
                         Spacer(Modifier.width(3.dp))
                         Text(
-                            "${r.liked}", fontSize = 8.sp,
-                            color = if (r.mine) Accent else TextSecondary,
+                            "${r.liked}", fontSize = 11.sp,
+                            color = if (r.mine) accent else secondary,
                         )
                     }
                 }
             }
-            // 楼中楼里「回复某人」：接口 beReplied[0].user.nickname 带出被回复者，内联弱化显示
-            val body = if (r.replyToUser.isEmpty()) {
-                AnnotatedString(r.content)
-            } else {
-                buildAnnotatedString {
-                    withStyle(SpanStyle(color = Accent.copy(alpha = 0.85f))) {
-                        append("回复 @${r.replyToUser}")
-                    }
-                    append("：")
-                    append(r.content)
-                }
-            }
             Text(
-                body, fontSize = 10.sp, color = TextPrimary, lineHeight = 13.sp,
+                replyText(r.replyToUser, r.content, accent, commentAuthorStyle(accent)), style = messageBodyStyle,
+                fontSize = 13.sp, color = primary, lineHeight = 18.sp,
                 modifier = Modifier.padding(top = 2.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun Modifier.copyBodyOnHold(body: String): Modifier {
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    return pointerInput(body, clipboard) {
+        detectTapGestures(onLongPress = { clipboard.setText(AnnotatedString(body)) })
     }
 }

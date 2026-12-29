@@ -1,38 +1,58 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    
+    <uses-sdk tools:overrideLibrary="com.google.android.horologist.media.ui.material3,com.google.android.horologist.media.ui.model" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- 播放保活（2026-09-26）：前台媒体服务 + 播放期 CPU/WiFi 锁，修复播放中被杀后台 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- API 33+ 通知运行时权限：不授予时服务照常运行，仅媒体通知不显示 -->
+    
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- 封面保存到下载文件夹：API 29+ 走 MediaStore.Downloads 免权限；
-         API 26~28 需直写公共目录，故仅对旧版本声明 -->
+    
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
-
-    <!-- 同一 APK 同时支持 Wear OS 与普通安卓：watch 特性声明为可选，
-         手机不受影响；Wear OS 运行时按 FEATURE_WATCH 走 PlayerNotificationManager -->
-    <uses-feature
-        android:name="android.hardware.type.watch"
-        android:required="false" />
-
+    
+<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    
+    <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="false" />
+    <uses-feature android:name="android.hardware.type.watch" android:required="false" />
+    
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.android.package-archive" />
+        </intent>
+    </queries>
+    
     <application
-        android:name=".NetMusicLiteApp"
+        android:name=".WmusicApp"
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
-        android:theme="@style/Theme.NCM">
-
+        android:theme="@style/Theme.NetMusicLite">
+        
+        <activity
+            android:name=".CrashReportActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -44,20 +64,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <!-- 播放保活：播放意图存在时由 PlayerEngine 拉起 startForeground，暂停即撤 -->
+        
         <service
             android:name=".data.PlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
-
-        <!-- ★ 系统媒体界面接入点（2026-10-01 对齐 OPPO 手表音乐包 com.allsaints.wearmusic）
-             系统（ColorOS Watch 表盘音乐卡片 / 下拉媒体控制 / 「正在播放」页）扫描这个
-             action 发现媒体会话服务并绑定，随后读 MediaSession 的元数据与播放状态渲染界面。
-             缺任何一项都扫不到：exported=true（允许系统进程绑定）+ mediaPlayback 前台类型 +
-             androidx.media3.session.MediaSessionService 这个 action。
-             注意：通知与前台保活仍归上面的 PlaybackService，本服务只做「被系统看见」，
-             不发自己的通知（见 MusicSessionService.onUpdateNotification 的覆盖说明）。 -->
+        
         <service
             android:name=".data.MusicSessionService"
             android:exported="true"
@@ -66,5 +78,15 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
-    </application>
+        
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updatefileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+</application>
 </manifest>

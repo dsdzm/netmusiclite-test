@@ -8,13 +8,6 @@ import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
 
-/**
- * 保存图片到「下载」文件夹。
- * - API 29+：MediaStore.Downloads（免存储权限，系统媒体库可见）
- * - API 26~28：外部存储公共 Download 目录直写（需 WRITE_EXTERNAL_STORAGE，
- *   manifest 已按 maxSdkVersion=28 声明）
- * 文件名：NetMusicLite_<歌名>_<艺人>_<时间戳>.jpg（非法字符统一替换为下划线）
- */
 object MediaSaver {
 
     fun saveCover(ctx: Context, bmp: Bitmap, title: String, artist: String): Boolean =

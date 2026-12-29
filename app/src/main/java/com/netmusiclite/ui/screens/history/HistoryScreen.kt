@@ -17,7 +17,7 @@ import com.netmusiclite.ui.nav.NavMotionKind
 import com.netmusiclite.ui.nav.NavMotionSpec
 import com.netmusiclite.ui.nav.navigateWithMotion
 
-/** 最近播放：本地播放历史（HistoryStore 记录，去重置顶），点歌即播整列 */
+ 
 @Composable
 fun HistoryScreen(nav: NavHostController) {
     val songs = HistoryStore.recent

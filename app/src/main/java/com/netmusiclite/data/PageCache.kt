@@ -5,51 +5,102 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
-/**
- * 页面数据缓存（2026-09-04 预加载专项）：
- * - 我喜欢 / 每日推荐 / 我创建的歌单 / 专辑与歌单详情：进过一次就吃缓存，不再每次联网拉取；
- * - 只有"有新的东西"才失效：红心变化清我喜欢缓存；收藏/新建歌单清歌单缓存；
- * - 每日推荐按自然日缓存（官方口径一天一换）；
- * - 专辑/歌单详情走 LRU（12 条）防内存膨胀；
- * - prefetch() 在启动时后台预拉，用户进页面即有数据、秒开。
- * 全部是会话级内存缓存（进程被杀即清），不落盘。
- */
 object PageCache {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // ---------- 我喜欢 ----------
-    @Volatile private var likedUid = -1L
-    @Volatile private var liked: List<Song>? = null
+    private data class LikedPage(val uid: Long, val songs: List<Song>)
+    private val likedMutex = Mutex()
+    @Volatile private var liked: LikedPage? = null
+    @Volatile private var likedRevision = 0L
 
-    /** 红心变化后调用：下次进「我喜欢」重新拉取 */
-    fun invalidateLiked() { liked = null }
+    @Synchronized
+    fun invalidateLiked() {
+        likedRevision++
+        liked = null
+    }
 
-    suspend fun likedSongs(uid: Long): List<Song> {
-        if (uid == likedUid) liked?.let { return it }
-        val fresh = runCatching { NcmApi.likedSongs(uid) }.getOrDefault(emptyList())
-        if (fresh.isNotEmpty()) {
-            liked = fresh; likedUid = uid
-            // 成功拉取即落盘快照：断网时「我喜欢」显示上次列表
-            withContext(Dispatchers.IO) { OfflineCache.saveLiked(fresh) }
-        } else if (liked == null) {
-            // 本次拉取失败（断网/接口异常）→ 上次的缓存快照兜底
-            OfflineCache.loadLiked()?.let { cached -> liked = cached; likedUid = uid }
+    
+
+    fun clearAccountScoped() {
+        invalidateLiked()
+        recommendedPlaylists = null; recommendedSongs = null
+        playlists = null; playlistsUid = -1L
+        albums = null; albumsUid = -1L
+        synchronized(details) { details.clear() }
+        synchronized(records) { records.clear() }
+    }
+
+    internal fun cachedLikedSongs(uid: Long): List<Song>? =
+        liked?.takeIf { uid > 0 && uid == it.uid }?.songs
+
+    suspend fun likedSongs(uid: Long, forceRefresh: Boolean = false): List<Song> {
+        val epoch = SessionStore.epoch
+        fun currentAccount() = uid > 0 && uid == SessionStore.uid && epoch == SessionStore.epoch
+        val before = liked
+        return likedMutex.withLock {
+            while (currentAccount()) {
+                if (!forceRefresh || liked !== before) cachedLikedSongs(uid)?.let { return@withLock it }
+                val revision = likedRevision
+                val fresh = MusicGateway.likedSnapshot(uid)
+                if (!currentAccount()) break
+                if (revision != likedRevision) continue
+                if (fresh?.complete == true) {
+                    withContext(Dispatchers.IO) {
+                        if (revision == likedRevision && currentAccount()) OfflineCache.saveLiked(uid, fresh.songs)
+                    }
+                    synchronized(this@PageCache) {
+                        if (revision == likedRevision && currentAccount()) {
+                            liked = LikedPage(uid, fresh.songs)
+                            return@withLock fresh.songs
+                        }
+                    }
+                    continue
+                }
+                // 部分结果及离线回退只用于本次显示，下次打开仍会尝试联网。
+                val fallback = fresh?.songs ?: cachedLikedSongs(uid)
+                    ?: withContext(Dispatchers.IO) { OfflineCache.loadLiked(uid) }
+                if (revision == likedRevision && currentAccount()) return@withLock fallback.orEmpty()
+            }
+            emptyList()
         }
-        return liked ?: fresh
     }
 
     // ---------- 每日推荐（按自然日缓存）----------
     @Volatile private var dailyDay = ""
     @Volatile private var daily: List<Song>? = null
 
-    suspend fun dailyRecommend(): List<Song> {
+    suspend fun dailyRecommend(forceRefresh: Boolean = false): List<Song> {
         val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
             .format(java.util.Date())
-        if (today == dailyDay) daily?.let { return it }
-        val fresh = NcmApi.dailyRecommend()
+        if (!forceRefresh && today == dailyDay) daily?.let { return it }
+        val fresh = MusicGateway.dailyRecommend()
         if (fresh.isNotEmpty()) { daily = fresh; dailyDay = today }
         return fresh
+    }
+
+    @Volatile private var recommendedPlaylists: List<PlaylistItem>? = null
+    @Volatile private var recommendedSongs: List<Song>? = null
+
+    suspend fun recommendPlaylists(force: Boolean = false): List<PlaylistItem> {
+        if (!force) recommendedPlaylists?.let { return it }
+        val epoch = SessionStore.epoch
+        val fresh = MusicGateway.personalizedPlaylists()
+        if (epoch != SessionStore.epoch) return emptyList()
+        if (fresh.isNotEmpty()) recommendedPlaylists = fresh
+        return fresh.ifEmpty { recommendedPlaylists.orEmpty() }
+    }
+
+    suspend fun recommendNewSongs(force: Boolean = false): List<Song> {
+        if (!force) recommendedSongs?.let { return it }
+        val epoch = SessionStore.epoch
+        val fresh = MusicGateway.personalizedNewSongs()
+        if (epoch != SessionStore.epoch) return emptyList()
+        if (fresh.isNotEmpty()) recommendedSongs = fresh
+        return fresh.ifEmpty { recommendedSongs.orEmpty() }
     }
 
     // ---------- 歌单列表（新建/收藏后失效）----------
@@ -58,83 +109,131 @@ object PageCache {
 
     fun invalidatePlaylists() { playlists = null }
 
-    suspend fun userPlaylists(uid: Long): List<PlaylistItem> {
-        if (uid == playlistsUid) playlists?.let { return it }
-        val fresh = NcmApi.userPlaylists(uid)
-        if (fresh.isNotEmpty()) { playlists = fresh; playlistsUid = uid }
-        return fresh
-    }
-
-    // ---------- 推荐歌单（匿名可拉，会话级缓存）----------
-    @Volatile private var recommend: List<PlaylistItem>? = null
-
-    fun invalidateRecommend() { recommend = null }
-
-    /**
-     * force=true 用于「换一批」；网络失败且非强制刷新时退回上次缓存。
-     */
-    suspend fun recommendPlaylists(force: Boolean = false): List<PlaylistItem> {
-        if (!force) recommend?.let { return it }
-        val fresh = runCatching { NcmApi.recommendPlaylists() }.getOrDefault(emptyList())
-        if (fresh.isNotEmpty()) {
-            recommend = fresh
+    suspend fun userPlaylists(uid: Long, forceRefresh: Boolean = false): List<PlaylistItem> {
+        if (uid <= 0L) return emptyList()
+        if (!forceRefresh && uid == playlistsUid) playlists?.let { return it }
+        val fresh = runCatching { MusicGateway.userPlaylistsOrNull(uid) }.getOrNull()
+        if (fresh != null) {
+            playlists = fresh; playlistsUid = uid
+            withContext(Dispatchers.IO) { OfflineCache.savePlaylists(uid, fresh) }
             return fresh
         }
-        return if (force) emptyList() else recommend ?: emptyList()
+        if (playlistsUid == uid) playlists?.let { return it }
+        if (playlistsUid != uid) playlists = null
+        val cached = withContext(Dispatchers.IO) { OfflineCache.loadPlaylists(uid) }
+        if (cached != null) { playlists = cached; playlistsUid = uid; return cached }
+        return emptyList()
     }
 
-    // ---------- 推荐新歌（匿名可拉，会话级缓存）----------
-    @Volatile private var recommendSongs: List<Song>? = null
-
-    fun invalidateRecommendSongs() { recommendSongs = null }
-
-    suspend fun recommendNewSongs(force: Boolean = false): List<Song> {
-        if (!force) recommendSongs?.let { return it }
-        val fresh = runCatching { NcmApi.recommendNewSongs() }.getOrDefault(emptyList())
-        if (fresh.isNotEmpty()) {
-            recommendSongs = fresh
-            return fresh
-        }
-        return if (force) emptyList() else recommendSongs ?: emptyList()
-    }
-
-    // ---------- 收藏的专辑（2026-09-30：「我创建的歌单」页新增「收藏的专辑」分栏）----------
+    
     // 与歌单列表同款会话级缓存：进过一次就吃缓存，收藏/取消收藏后由 invalidate 清理
     @Volatile private var albumsUid = -1L
     @Volatile private var albums: List<AlbumItem>? = null
 
     fun invalidateAlbumSublist() { albums = null }
 
-    suspend fun albumSublist(uid: Long): List<AlbumItem> {
-        if (uid == albumsUid) albums?.let { return it }
-        val fresh = NcmApi.albumSublist()
-        if (fresh.isNotEmpty()) { albums = fresh; albumsUid = uid }
-        return fresh
+    suspend fun albumSublist(uid: Long, forceRefresh: Boolean = false): List<AlbumItem> {
+        if (uid <= 0L) return emptyList()
+        if (!forceRefresh && uid == albumsUid) albums?.let { return it }
+        val fresh = runCatching { MusicGateway.albumSublistOrNull() }.getOrNull()
+        if (fresh != null) {
+            albums = fresh; albumsUid = uid
+            withContext(Dispatchers.IO) { OfflineCache.saveAlbums(uid, fresh) }
+            return fresh
+        }
+        if (albumsUid == uid) albums?.let { return it }
+        if (albumsUid != uid) albums = null
+        val cached = withContext(Dispatchers.IO) { OfflineCache.loadAlbums(uid) }
+        if (cached != null) { albums = cached; albumsUid = uid; return cached }
+        return emptyList()
     }
 
     // ---------- 专辑 / 歌单详情（LRU，最多 12 条）----------
+     
+    private fun accountUid(): Long = SessionStore.uid
     private const val DETAIL_MAX = 12
     private val details = object : LinkedHashMap<String, Any>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Any>?): Boolean =
             size > DETAIL_MAX
     }
 
-    suspend fun albumDetail(id: Long): Triple<String, String?, List<Song>>? {
-        synchronized(details) {
-            (details["al:$id"] as? Triple<String, String?, List<Song>>)?.let { return it }
+    @Suppress("UNCHECKED_CAST")
+    internal fun cachedAlbumDetail(id: Long): MusicGateway.AlbumDetail? =
+        synchronized(details) { details["al:${accountUid()}:$id"] as? MusicGateway.AlbumDetail }
+
+    suspend fun albumDetail(id: Long): MusicGateway.AlbumDetail? {
+        val uid = accountUid()
+        val key = "al:$uid:$id"
+        cachedAlbumDetail(id)?.let { return it }
+        val fresh = MusicGateway.albumDetail(id)
+        if (fresh != null) {
+            synchronized(details) { details[key] = fresh }
+            // 离线缓存：点开过的专辑自动落盘（与歌单详情同一口径），断网可再进
+            OfflineCache.saveAlbumDetail(uid, id, fresh)
+            return fresh
         }
-        val fresh = NcmApi.albumDetail(id) ?: return null
-        synchronized(details) { details["al:$id"] = fresh }
+        // 断网/失败兜底：只吃当前账号上次点开时落盘的快照
+        return OfflineCache.loadAlbumDetail(uid, id)?.also { cached ->
+            synchronized(details) { details[key] = cached }
+        }
+    }
+
+     
+    fun invalidateAlbumDetail(id: Long) {
+        synchronized(details) { details.remove("al:${accountUid()}:$id") }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun cachedPlaylistDetail(id: Long): Pair<PlaylistItem, List<Song>>? =
+        synchronized(details) { details["pl:${accountUid()}:$id"] as? Pair<PlaylistItem, List<Song>> }
+
+    suspend fun playlistDetail(id: Long): Pair<PlaylistItem, List<Song>>? {
+        val uid = accountUid()
+        val key = "pl:$uid:$id"
+        cachedPlaylistDetail(id)?.let { return it }
+        val fresh = MusicGateway.playlistDetail(id)
+        if (fresh != null) {
+            synchronized(details) { details[key] = fresh }
+            // 离线缓存：点击过的歌单自动落盘（仅列表数据，非音频），断网可再进
+            OfflineCache.savePlaylistDetail(uid, id, fresh.first, fresh.second)
+            return fresh
+        }
+        // 断网/失败兜底：只吃当前账号上次点击时落盘的快照（红心标识由 PlayerEngine.likedIds 离线恢复）
+        return OfflineCache.loadPlaylistDetail(uid, id)?.also { cached ->
+            synchronized(details) { details[key] = cached }
+        }
+    }
+
+    
+    
+    // 返回时吃缓存原样还原（tab 由 rememberSaveable 恢复、数据由这里恢复），
+    // 不重拉、列表不闪「加载中/暂无专辑」。与专辑/歌单详情同款 LRU 策略。
+    // 关注态写穿：用户在艺人页点关注/取消后由 [setArtistFollowing] 同步覆盖，
+    // 返回不会闪旧值；拉取失败（page == null）不落缓存，下次进入重试。
+    @Suppress("UNCHECKED_CAST")
+    internal fun cachedArtistBundle(id: Long): Triple<MusicGateway.ArtistPage?, List<AlbumItem>, Boolean>? =
+        synchronized(details) { details["ar:${accountUid()}:$id"] as? Triple<MusicGateway.ArtistPage?, List<AlbumItem>, Boolean> }
+
+    suspend fun artistBundle(id: Long): Triple<MusicGateway.ArtistPage?, List<AlbumItem>, Boolean>? {
+        val key = "ar:${accountUid()}:$id"
+        cachedArtistBundle(id)?.let { return it }
+        val page = runCatching { MusicGateway.artistHot(id) }.getOrNull()
+        val albums = runCatching { MusicGateway.artistAlbums(id) }.getOrDefault(emptyList())
+        // 关注红心真实状态（旧版固定 false，已关注的艺人也显示未关注）
+        val following = runCatching { MusicGateway.artistFollowed(id) }.getOrDefault(false)
+        val fresh = Triple(page, albums, following)
+        if (page != null) synchronized(details) { details[key] = fresh }
         return fresh
     }
 
-    suspend fun playlistDetail(id: Long): Pair<PlaylistItem, List<Song>>? {
+     
+    fun setArtistFollowing(id: Long, following: Boolean) {
+        val key = "ar:${accountUid()}:$id"
         synchronized(details) {
-            (details["pl:$id"] as? Pair<PlaylistItem, List<Song>>)?.let { return it }
+            @Suppress("UNCHECKED_CAST")
+            val cur = details[key] as? Triple<MusicGateway.ArtistPage?, List<AlbumItem>, Boolean> ?: return
+            details[key] = Triple(cur.first, cur.second, following)
         }
-        val fresh = NcmApi.playlistDetail(id) ?: return null
-        synchronized(details) { details["pl:$id"] = fresh }
-        return fresh
     }
 
     // ---------- 听歌排行（10 分钟 TTL：页面秒开，又不至于「听完歌次数不变」。
@@ -144,16 +243,16 @@ object PageCache {
 
     suspend fun userRecord(uid: Long, type: Int): List<PlayRecord> {
         // key 用自愈后的 uid：uid=0 期间 heal 成功的话，缓存直接挂到真实 uid 名下
-        val u = NcmApi.ensureUid().takeIf { it > 0L } ?: uid
+        val u = MusicGateway.ensureUid().takeIf { it > 0L } ?: uid
         val key = "${u}_$type"
         val hit = synchronized(records) { records[key] }
         if (hit != null && System.currentTimeMillis() - hit.first < RECORD_TTL_MS) return hit.second
-        val fresh = NcmApi.userRecord(u, type)
+        val fresh = MusicGateway.userRecord(u, type)
         if (fresh.isNotEmpty()) synchronized(records) { records[key] = System.currentTimeMillis() to fresh }
         return fresh
     }
 
-    /** 听歌上报（scrobble）成功后调用：排行缓存失效，下次进页即见最新次数 */
+     
     fun invalidateRecord() { synchronized(records) { records.clear() } }
 
     // ---------- 热搜榜（会话级缓存） ----------
@@ -161,17 +260,15 @@ object PageCache {
 
     suspend fun searchHot(): List<HotSearch> {
         hotSearch?.let { return it }
-        val fresh = NcmApi.searchHot()
+        val fresh = MusicGateway.searchHot()
         if (fresh.isNotEmpty()) hotSearch = fresh
         return fresh
     }
 
-    /** 收藏歌曲进某歌单后调用：该歌单详情下次重新拉取 */
-    fun invalidatePlaylistDetail(id: Long) { synchronized(details) { details.remove("pl:$id") } }
+     
+    fun invalidatePlaylistDetail(id: Long) { synchronized(details) { details.remove("pl:${accountUid()}:$id") } }
 
-    // ---------- 好友 / 私信会话（30s TTL + 秒显快照）----------
-    // 旧版 FriendsScreen 每次返回都白屏等「好友列表 + 私信会话」两个串行网络请求（约 1s）。
-    // 现在进页先吃 cachedFriends/cachedSessions 快照秒显，LaunchedEffect 再用 TTL 包装刷新。
+
     private const val SOCIAL_TTL_MS = 30L * 1000
     @Volatile private var friendsUid = -1L
     @Volatile private var friendsAt = 0L
@@ -179,28 +276,34 @@ object PageCache {
     @Volatile private var sessionsAt = 0L
     @Volatile private var sessionsList: List<ChatSession> = emptyList()
 
-    /** 进页即显的缓存快照（null = 从未拉取过，仍需显示 loading） */
+     
     fun cachedFriends(uid: Long): List<FriendInfo>? =
         friendsList.takeIf { uid == friendsUid && it.isNotEmpty() }
 
     fun cachedSessions(): List<ChatSession>? = sessionsList.takeIf { it.isNotEmpty() }
 
-    /** 发送消息/分享歌曲后调用：会话的 lastText/未读已变化，下次强制重拉 */
+     
     fun invalidateMsgSessions() { sessionsList = emptyList(); sessionsAt = 0L }
+
+     
+    fun markSessionRead(uid: Long) {
+        sessionsList = sessionsList.map { if (it.userId == uid) it.copy(unread = 0) else it }
+        sessionsAt = 0L
+    }
 
     suspend fun friends(uid: Long): List<FriendInfo> {
         if (uid == friendsUid && friendsList.isNotEmpty() &&
             System.currentTimeMillis() - friendsAt < SOCIAL_TTL_MS) return friendsList
-        val fresh = NcmApi.friends(uid)
+        val fresh = MusicGateway.friends(uid)
         if (fresh.isNotEmpty()) {
             friendsList = fresh; friendsUid = uid; friendsAt = System.currentTimeMillis()
         }
         return fresh.ifEmpty { friendsList }
     }
 
-    /** 同 msgSessions()，但保留失败信号（null）：MessagesScreen 需要区分「无会话」与「接口不可用」 */
+     
     suspend fun msgSessionsRaw(): List<ChatSession>? {
-        val fresh = NcmApi.msgSessions()
+        val fresh = MusicGateway.msgSessions()
         if (fresh != null) { sessionsList = fresh; sessionsAt = System.currentTimeMillis() }
         return fresh
     }
@@ -212,7 +315,20 @@ object PageCache {
         return msgSessionsRaw().orEmpty().ifEmpty { sessionsList }
     }
 
-    /** 启动预加载：我喜欢/歌单/每日推荐后台预热，进页面秒开 */
+    
+
+    fun trimMemory(aggressive: Boolean = false) {
+        synchronized(details) { details.clear() }
+        synchronized(records) { records.clear() }
+        if (!aggressive) return
+        // These three have account-scoped offline snapshots. Daily/social have none;
+        // preserve their existing first-paint and offline behavior.
+        invalidateLiked()
+        invalidatePlaylists()
+        invalidateAlbumSublist()
+    }
+
+     
     fun prefetch() {
         val uid = SessionStore.uid
         if (uid <= 0L) return

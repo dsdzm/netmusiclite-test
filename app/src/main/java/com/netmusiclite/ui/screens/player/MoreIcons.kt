@@ -1,5 +1,8 @@
 package com.netmusiclite.ui.screens.player
 
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import com.netmusiclite.data.AppearancePrefs
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -9,8 +12,21 @@ import androidx.compose.ui.graphics.vector.PathBuilder
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
 
-/** More 二级菜单专用线性图标，避免改动其他页面共用的 NcmIcons。 */
+ 
+ 
 internal object MoreIcons {
+    val Loop: ImageVector get() = Icons.Rounded.Repeat
+    val Shuffle: ImageVector get() = Icons.Rounded.Shuffle
+    val Single: ImageVector get() = Icons.Rounded.RepeatOne
+    val Heart: ImageVector get() = Icons.Rounded.MonitorHeart
+    val Download: ImageVector get() = Icons.Rounded.Download
+    val Queue: ImageVector get() = Icons.Rounded.QueueMusic
+    val Sleep: ImageVector get() = Icons.Rounded.Bedtime
+    val Collect: ImageVector get() = Icons.Rounded.BookmarkAdd
+    val Share: ImageVector get() = Icons.Rounded.Share
+}
+
+private object ClassicMoreIcons {
     private fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
         ImageVector.Builder(
             name = name,
@@ -34,7 +50,7 @@ internal object MoreIcons {
     ) { block() }
 
     val Loop = icon("MoreLoop") {
-        // 重绘 v2（2026-09-25）：双箭头循环圆环（上下半弧 + 两枚直 chevron），与旧版双横线剪影完全区分
+        
         line { moveTo(5.5f, 12f); curveTo(5.5f, 8.41f, 8.41f, 5.5f, 12f, 5.5f); curveTo(15.59f, 5.5f, 18.5f, 8.41f, 18.5f, 12f) }
         line { moveTo(16.3f, 12.7f); lineTo(18.5f, 14.8f); lineTo(20.7f, 12.7f) }
         line { moveTo(18.5f, 12f); curveTo(18.5f, 15.59f, 15.59f, 18.5f, 12f, 18.5f); curveTo(8.41f, 18.5f, 5.5f, 15.59f, 5.5f, 12f) }
@@ -42,7 +58,7 @@ internal object MoreIcons {
     }
 
     val Shuffle = icon("MoreShuffle") {
-        // 重绘 v2（2026-09-25）：X 交叉双直箭头 + 圆头 chevron，与旧版缓波纹剪影完全区分
+        
         line { moveTo(3.8f, 6.6f); lineTo(6.2f, 6.6f); lineTo(17.7f, 17.3f) }
         line { moveTo(17.5f, 15.2f); lineTo(19.9f, 17.3f); lineTo(17.5f, 19.4f) }
         line { moveTo(3.8f, 17.4f); lineTo(6.2f, 17.4f); lineTo(17.7f, 6.7f) }
@@ -50,7 +66,7 @@ internal object MoreIcons {
     }
 
     val Single = icon("MoreSingleLoop") {
-        // 重绘 v2（2026-09-25）：完整圆环顶部缺口 + 直 chevron 箭头 + 加粗居中「1」
+        
         line {
             moveTo(9.7f, 5.6f); curveTo(5.6f, 7.0f, 4.6f, 9.5f, 4.6f, 12f)
             curveTo(4.6f, 15.8f, 7.9f, 18.9f, 12f, 18.9f)
@@ -64,7 +80,7 @@ internal object MoreIcons {
     }
 
     val Heart = icon("MoreHeartMode") {
-        // 重绘 v2（2026-09-25）：心形轮廓 + 全宽心电脉冲，与旧版内嵌笑弧剪影完全区分
+        
         line { moveTo(12f, 19.4f); curveTo(8.4f, 16.2f, 5f, 13.5f, 5f, 9.9f); curveTo(5f, 7.2f, 6.8f, 5.5f, 9.1f, 5.5f); curveTo(10.5f, 5.5f, 11.5f, 6.3f, 12f, 7.3f); curveTo(12.5f, 6.3f, 13.5f, 5.5f, 14.9f, 5.5f); curveTo(17.2f, 5.5f, 19f, 7.2f, 19f, 9.9f); curveTo(19f, 13.5f, 15.6f, 16.2f, 12f, 19.4f); close() }
         line { moveTo(7.4f, 11.6f); lineTo(9.9f, 11.6f); lineTo(11.1f, 9.8f); lineTo(12.6f, 13.6f); lineTo(13.9f, 11.6f); lineTo(16.6f, 11.6f) }
     }
@@ -83,7 +99,7 @@ internal object MoreIcons {
     }
 
     val Sleep = icon("MoreSleepTimer") {
-        // 重绘 v2（2026-09-25）：整圆钟体 + 中心指针 + 右上角圆头 z，与旧版剪影完全区分
+        
         line {
             moveTo(18.3f, 12.6f); curveTo(18.3f, 16.41f, 15.21f, 19.5f, 11.4f, 19.5f)
             curveTo(7.59f, 19.5f, 4.5f, 16.41f, 4.5f, 12.6f)

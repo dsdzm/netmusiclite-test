@@ -18,17 +18,25 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 
-/** ZXing 生成二维码（圆角白底卡片内呈现，扫码友好） */
+ 
 @Composable
 fun QrCodeImage(content: String, size: Dp, modifier: Modifier = Modifier) {
-    val bitmap = remember(content) {
+    
+
+    val px = with(androidx.compose.ui.platform.LocalDensity.current) { size.roundToPx() }
+        .coerceIn(128, 512)
+    val bitmap = remember(content, px) {
         runCatching {
-            val s = 66
             val hints = mapOf(EncodeHintType.MARGIN to 1, EncodeHintType.CHARACTER_SET to "UTF-8")
-            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, s, s, hints)
-            val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
-            for (x in 0 until s) for (y in 0 until s) {
-                bmp.setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, px, px, hints)
+            val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+            // 逐行 setPixels（原逐像素 setPixel 在 300px 级会明显卡主线程）
+            val row = IntArray(px)
+            for (y in 0 until px) {
+                for (x in 0 until px) {
+                    row[x] = if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                }
+                bmp.setPixels(row, 0, px, 0, y, px, 1)
             }
             bmp
         }.getOrNull()

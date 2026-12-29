@@ -1,16 +1,12 @@
 package com.netmusiclite.data
 
 import android.graphics.Bitmap
+import kotlin.math.ceil
+import kotlin.math.exp
 
-/**
- * 位图高斯模糊工具（纯 Kotlin 分离式盒式模糊，滑窗累加，API 无关）。
- * 与 BackgroundStore 内同源算法保持一致：
- * 设备 API 30（无 RenderEffect / Modifier.blur，需 API 31+），封面查看页的边缘模糊
- * 只能走「预模糊位图」路线——一律先缩到小图再模糊，再放大铺满（性能与观感兼顾）。
- */
 object ImageBlur {
 
-    /** 缩放到指定边长（等比，长边 = side），返回新图；原图小于 side 时原样返回 */
+     
     fun scaleToSide(src: Bitmap, side: Int): Bitmap {
         val maxSide = maxOf(src.width, src.height)
         if (maxSide <= side) return src
@@ -20,7 +16,113 @@ object ImageBlur {
         return Bitmap.createScaledBitmap(src, w, h, true)
     }
 
-    /** 三轮盒式模糊（近似高斯）；[passes] 每轮双向滑窗，radius 越大越糊 */
+    
+
+    fun gaussian(src: Bitmap, sigma: Float): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w <= 1 || h <= 1 || sigma < 0.5f) return src
+        val radius = ceil(sigma * 2.5f).toInt().coerceAtLeast(1)
+        val kernel = FloatArray(radius * 2 + 1)
+        val denom = 2.0 * sigma * sigma
+        var sum = 0.0
+        for (i in -radius..radius) {
+            val v = exp(-(i * i) / denom)
+            kernel[i + radius] = v.toFloat()
+            sum += v
+        }
+        for (i in kernel.indices) kernel[i] = (kernel[i] / sum).toFloat()
+
+        val n = w * h
+        val px = IntArray(n)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val rp = FloatArray(n)
+        val gp = FloatArray(n)
+        val bp = FloatArray(n)
+        for (i in 0 until n) {
+            val p = px[i]
+            rp[i] = ((p shr 16) and 0xFF).toFloat()
+            gp[i] = ((p shr 8) and 0xFF).toFloat()
+            bp[i] = (p and 0xFF).toFloat()
+        }
+        // 横趟结果 → rp/gp/bp（覆盖原值），竖趟结果 → tr/tg/tb，最后合回 rp/gp/bp
+        val tr = FloatArray(n)
+        val tg = FloatArray(n)
+        val tb = FloatArray(n)
+        convolve(rp, tr, w, h, kernel, radius, true)
+        convolve(gp, tg, w, h, kernel, radius, true)
+        convolve(bp, tb, w, h, kernel, radius, true)
+        convolve(tr, rp, w, h, kernel, radius, false)
+        convolve(tg, gp, w, h, kernel, radius, false)
+        convolve(tb, bp, w, h, kernel, radius, false)
+        val out = IntArray(n)
+        for (i in 0 until n) {
+            out[i] = (0xFF shl 24) or
+                (rp[i].toInt().coerceIn(0, 255) shl 16) or
+                (gp[i].toInt().coerceIn(0, 255) shl 8) or
+                bp[i].toInt().coerceIn(0, 255)
+        }
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.setPixels(out, 0, w, 0, 0, w, h)
+        return bmp
+    }
+
+    
+
+    fun alphaMaskGaussian(src: Bitmap, sigma: Float): Bitmap {
+        val w = src.width
+        val h = src.height
+        val n = w * h
+        val px = IntArray(n)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val a = FloatArray(n)
+        for (i in 0 until n) a[i] = ((px[i] ushr 24) and 0xFF).toFloat()
+        if (w > 1 && h > 1 && sigma >= 0.5f) {
+            val radius = ceil(sigma * 2.5f).toInt().coerceAtLeast(1)
+            val kernel = FloatArray(radius * 2 + 1)
+            val denom = 2.0 * sigma * sigma
+            var sum = 0.0
+            for (i in -radius..radius) {
+                val v = exp(-(i * i) / denom)
+                kernel[i + radius] = v.toFloat()
+                sum += v
+            }
+            for (i in kernel.indices) kernel[i] = (kernel[i] / sum).toFloat()
+            val tmp = FloatArray(n)
+            convolve(a, tmp, w, h, kernel, radius, true)
+            convolve(tmp, a, w, h, kernel, radius, false)
+        }
+        val out = IntArray(n)
+        for (i in 0 until n) {
+            out[i] = (a[i].toInt().coerceIn(0, 255) shl 24) or 0x00FFFFFF
+        }
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.setPixels(out, 0, w, 0, 0, w, h)
+        return bmp
+    }
+
+         private fun convolve(
+        src: FloatArray, dst: FloatArray, w: Int, h: Int,
+        kernel: FloatArray, r: Int, horizontal: Boolean,
+    ) {
+        val len = if (horizontal) w else h
+        val other = if (horizontal) h else w
+        val step = if (horizontal) 1 else w
+        for (o in 0 until other) {
+            val base = if (horizontal) o * w else o
+            for (x in 0 until len) {
+                var acc = 0f
+                for (k in -r..r) {
+                    var s = x + k
+                    if (s < 0) s = 0 else if (s >= len) s = len - 1
+                    acc += src[base + s * step] * kernel[k + r]
+                }
+                dst[base + x * step] = acc
+            }
+        }
+    }
+
+     
     fun blur(src: Bitmap, radius: Int, passes: Int = 3): Bitmap {
         val w = src.width
         val h = src.height
@@ -37,15 +139,12 @@ object ImageBlur {
         return out
     }
 
-    /** 便捷：缩放 + 模糊一步到位（供封面查看页背景层使用） */
+     
     fun blurScaled(src: Bitmap, side: Int = 220, radius: Int = 7, passes: Int = 2): Bitmap =
         blur(scaleToSide(src, side), radius, passes)
 
-    /**
-     * 封面主色（供封面查看页做光晕）：缩到 48px 统计「饱和且不暗」的像素均值，
-     * 再按亮度提亮到适合发光的值（深色封面也能透出可见的光晕）。
-     * 无饱和像素（纯灰图）时回退白色。
-     */
+    
+
     fun dominantColor(src: Bitmap): androidx.compose.ui.graphics.Color {
         val bmp = scaleToSide(src, 48)
         val px = IntArray(bmp.width * bmp.height)

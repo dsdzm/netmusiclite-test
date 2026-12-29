@@ -1,93 +1,93 @@
 package com.netmusiclite.ui.components
 
+import android.os.SystemClock
 import android.view.ViewConfiguration
-import androidx.compose.animation.core.AnimationState
-import androidx.compose.animation.core.DecayAnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.rememberSplineBasedDecay
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.ui.focus.FocusRequester
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.wear.compose.foundation.requestFocusOnHierarchyActive
+import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
+import androidx.wear.compose.foundation.rotary.rotaryScrollable
+import com.netmusiclite.ui.nav.LocalClassicIsPreviewLayer
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.rotary.onPreRotaryScrollEvent
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.platform.LocalContext
+import com.netmusiclite.data.RotaryTuning
+import com.netmusiclite.ui.m3e.adaptiveDispatchRawDelta
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.sign
 
-/**
- * 表冠 → LazyList 动画滚动 + 惯性滑行 + 可选吸附。
- *
- * ColorOS 手表的表冠走标准 Android 旋入式输入（SOURCE_ROTARY_ENCODER /
- * MotionEvent.AXIS_SCROLL，Compose onRotaryScrollEvent 的 verticalScrollPixels
- * 已按系统 verticalScrollFactor 缩放），无 OPPO 专用 API。
- *
- * ★ v2 适配要点（v1 因 dispatchRawDelta 逐事件跳变被反馈"过快"，后全局禁用）：
- * 1) 累积管道：事件像素先累积进 pending，由单个协程循环用 animateScrollBy
- *    （定长 80ms tween）消化——平滑连续、无逐格瞬跳，且单段延迟有上限；
- *    ⚠ 勿改回低刚度弹簧：弹簧收尾慢，高灵敏度下事件排队积压 → 滚动延迟大（真机实测）；
- * 2) 双通道输入：RotaryScrollEvent（表冠标准通道）+ PointerEventType.Scroll
- *    （通用滚轮通道，按系统 scaledVerticalScrollFactor 换算像素）统一进管道，
- *    Initial 消费阶段先于 LazyColumn 内建滚轮处理；
- * 3) 触感（2026-10-01 重接）：两条输入通道在**乘灵敏度之前**把原始像素增量交给
- *    NcmHaptics.crownDetent()，由它按「一个物理格 = scaledVerticalScrollFactor 像素」
- *    累积取整，每格震一记。震动走 OPPO 私有线性马达（effectType 302，
- *    见 NcmHaptics.kt 头注），非 OPPO 机型自动降级为系统 EFFECT_TICK。
- *    ⚠ 只在输入侧调用一次，勿在 pipeline/fling/snap 里补震——惯性滑行不震；
- * 4) 惯性：emit 时按事件间隔估计内容滚动速度（指数平滑），停转排空后速度
- *    达 300px/s 且距最后事件 <260ms → spline 衰减惯性滑行
- *    （2026-09-04 真机要求；阈值/窗口 2026-10-01 下调，见 FLING_* 常量注释）；
- *    滑行中再次转冠立即打断，滑到列表尽头自动停；
- * 5) 吸附：snap=true 时惯性结束后自动吸附最近项居中（机制保留，当前调用点全 false）。
- *
- * 灵敏度：0.4/0.22 真机过快，0.05 初版偏慢，按要求调至 0.5。
- * （动画管道不改变每格总位移，只改平滑度）
- * 一键禁用：ROTARY_ENABLED 改回 false，走 rotaryDisabled() 空挂载，各调用点无需改动。
- */
 const val ROTARY_ENABLED = true
-const val ROTARY_SENSITIVITY = 0.5f
+ 
+const val ROTARY_SENSITIVITY = 0.55f
+
+const val HUAWEI_ROTARY_SENSITIVITY = 0.5f
+
+ 
+fun effectiveRotarySensitivity(): Float =
+    if (com.netmusiclite.data.DeviceCompat.isHuaweiWatch) HUAWEI_ROTARY_SENSITIVITY
+    else ROTARY_SENSITIVITY
 private const val SNAP_DELAY_MS = 140L
 
-/** 惯性速度阈值（px/s，低于此值停转即停）。
- *  ⚠ 别往上调：emit 收到的是**已乘灵敏度**的像素增量（每格≈55px），
- *  400 要每秒 7 格以上才够，中速转动永远等不到惯性（2026-10-01 实测结论）。
- *  300 ≈ 每秒 5 格，慢转单格仍不会误触发——首帧 dt 极大，速度估计≈0。*/
-private const val FLING_MIN_VELOCITY = 300f
+ 
+private const val RATE_TAU_MS = 120f
 
-/** 最后事件宽限窗口。
- *  ⚠ 必须明显大于 ROTARY_SCROLL_SPEC.durationMillis(80ms)：停转后主循环还要把
- *  最后一截 pending 用 80ms tween 滚完，才轮到判惯性；窗口若只有 120ms，
- *  扣掉动画 + 帧抖动就会经常判「已凉」→ 惯性时有时无。取 260ms 留足余量。
- *  该窗口只决定「允不允许滑」，不引入延迟：滑行仍在排空结束的那一刻起跑。*/
-private const val FLING_GRACE_MS = 260L
+ 
+private const val RATE_NEW_GESTURE_MS = 250L
 
-/** 滚动动画：定长短动画（LinearOutSlowIn，80ms）。
- *  ⚠ 不用低刚度弹簧——弹簧收尾耗时长，每段增量要等上一段 settle 才排到，
- *  高灵敏度下事件积压 = 明显滚动延迟（0.5 档真机实测）；定长 tween 把
- *  单段延迟上限锁死（110ms 仍有感，2026-09-04 真机要求再降 → 80ms），
- *  且循环每次排空全部 pending 积压，快转也追得上 */
-private val ROTARY_SCROLL_SPEC = tween<Float>(
-    durationMillis = 80,
-    easing = LinearOutSlowInEasing,
-)
+ 
+private const val RATE_NEW_GESTURE_DT_MS = 500L
 
-/** 吸附动画：短促缓出，贴合 ColorOS 卡片吸附手感 */
+ 
+private const val SERVO_TAU_MS = 120f
+
+ 
+private const val SETTLE_TAU_MS = 120f
+
+ 
+private const val VEL_TAU_MS = 60f
+
+private const val SERVO_CAP_DETENTS_PER_SEC = 2.6f
+
+ 
+private const val SERVO_CAP_MIN = 120f
+
+ 
+private const val IDLE_AFTER_MS = 110L
+
+private const val GLIDE_MIN_VELOCITY = 450f
+
+ 
+private const val GLIDE_TAU_MS = 550f
+
+ 
+private const val STOP_VELOCITY = 12f
+
+ 
 private val ROTARY_SNAP_SPEC = tween<Float>(durationMillis = 160, easing = FastOutSlowInEasing)
 
-/** 屏蔽表冠：只吞表冠事件，不做任何事；触摸手势（点击/拖动）不受影响。
- *  供需要禁用表冠的页面显式挂载（如音量页）；rotaryList/rotaryCustom 在
- *  ROTARY_ENABLED=false 时也回退到它 */
 fun Modifier.rotaryDisabled(): Modifier = this
     .onRotaryScrollEvent { true }
     .pointerInput(Unit) {
@@ -99,95 +99,175 @@ fun Modifier.rotaryDisabled(): Modifier = this
         }
     }
 
-/**
- * 表冠增量累积管道：emit() 把像素增量塞进 pending，单个协程循环消化；
- * 同时按事件间隔估计滚动速度，停转后触发惯性滑行（onFling）。
- * 主循环：排空积压 → 惯性滑行（转冠/到边即断）→ 回到排空 → 无事可做才结束。
- * （刻度震动在输入侧发出，管道本身不触碰 NcmHaptics；惯性滑行不震）
- */
-private class RotaryPipeline(
+object RotaryFallback {
+    // 同屏弹层关闭后，恢复下层仍在前台的处理器。
+    private val handlers = linkedMapOf<Any, (Float) -> Boolean>()
+
+    fun register(t: Any, h: (Float) -> Boolean) {
+        handlers[t] = h
+    }
+
+    fun unregister(t: Any) {
+        handlers.remove(t)
+    }
+
+    fun deliver(deltaPx: Float): Boolean = handlers.values.lastOrNull()?.invoke(deltaPx) ?: false
+}
+
+object RotaryScrollActivity {
+    private val owner = mutableStateOf<RotaryPipeline?>(null)
+    val active: Boolean get() = owner.value != null
+
+    internal fun drives(state: ScrollableState): Boolean = owner.value?.state === state
+
+    internal fun begin(token: RotaryPipeline) { owner.value = token }
+    internal fun end(token: RotaryPipeline) {
+        if (owner.value === token) owner.value = null
+    }
+}
+internal class RotaryPipeline(
+    val state: ScrollableState,
     private val scope: CoroutineScope,
-    private val state: LazyListState,
-    private val flingDecay: DecayAnimationSpec<Float>,
+    
+
+    private val dispatch: (Float) -> Float,
     private val onSettled: (suspend () -> Unit)?,
 ) {
-    private var pending = 0f
+    private enum class Phase { ACTIVE, GLIDE, SETTLE }
+
+    private var target = 0f    
+    private var applied = 0f   // 已应用位移 px（虚拟坐标；ACTIVE/SETTLE 收敛到 target）
+    private var vApp = 0f      // 当前应用速度 px/s —— 跨阶段共享的连续状态（交接无突跳的根基）
+    private var vRate = 0f     // 冠速估计 px/s（事件速率 EMA）
+    private var eventMag = 55f // 每格像素当量（EMA，伺服限幅用）
+    private var lastEmitMs = 0L
+    private var phase = Phase.ACTIVE
     private var job: Job? = null
     private var snapJob: Job? = null
-    private var velocity = 0f      // 内容滚动速度估计 px/s（带符号）
-    private var lastEmitMs = 0L
+
+    fun stop() {
+        job?.cancel()
+        job = null
+        snapJob?.cancel()
+        snapJob = null
+        target = 0f
+        applied = 0f
+        vApp = 0f
+        vRate = 0f
+        eventMag = 55f
+        lastEmitMs = 0L
+        RotaryScrollActivity.end(this)
+    }
 
     fun emit(deltaPx: Float) {
-        if (deltaPx == 0f) return
-        val now = System.currentTimeMillis()
+        if (!deltaPx.isFinite() || deltaPx == 0f) return
+        RotaryScrollActivity.begin(this)
+        val now = SystemClock.uptimeMillis()
         synchronized(this) {
-            pending += deltaPx
-            val dt = now - lastEmitMs
-            velocity = if (dt in 1..200) {
-                // 连续转动：指数平滑，稳定估计当前速度
-                velocity * 0.6f + (deltaPx / dt * 1000f) * 0.4f
+            val dtE = if (lastEmitMs == 0L) Long.MAX_VALUE else now - lastEmitMs
+            target += deltaPx
+            vRate = if (dtE > RATE_NEW_GESTURE_MS) {
+                // 久停后重新起手（含本管道首个事件）：直接取本次速率；dt 封顶避免初速趋 0
+                deltaPx / (minOf(dtE, RATE_NEW_GESTURE_DT_MS).toFloat() / 1000f)
             } else {
-                deltaPx / dt.coerceAtLeast(1L) * 1000f  // 新手势，直接取本次
+                val dtc = dtE.coerceAtLeast(1L).toFloat()
+                val inst = deltaPx / dtc * 1000f
+                vRate + (inst - vRate) * (1f - exp(-dtc / RATE_TAU_MS))
             }
+            eventMag += (abs(deltaPx) - eventMag) * 0.3f
             lastEmitMs = now
+            phase = Phase.ACTIVE  // 滑行/收尾中接到新事件：立即切回转动（vApp 连续，无跳变）
         }
         snapJob?.cancel()
         snapJob = null
         if (job?.isActive != true) {
-            job = scope.launch {
-                while (true) {
-                    // 1) 排空全部积压（滚动动画不震动）
-                    while (true) {
-                        val d = synchronized(this@RotaryPipeline) {
-                            val t = pending; pending = 0f; t
-                        }
-                        if (abs(d) < 0.01f) break
-                        state.animateScrollBy(d, ROTARY_SCROLL_SPEC)
-                    }
-                    // 2) 停转不久且速度够 → 惯性滑行（滑行不震动）
-                    val v: Float
-                    val since: Long
-                    synchronized(this@RotaryPipeline) {
-                        v = velocity; velocity = 0f
-                        since = System.currentTimeMillis() - lastEmitMs
-                    }
-                    if (abs(v) >= FLING_MIN_VELOCITY && since < FLING_GRACE_MS) {
-                        fling(v)
-                        continue  // 滑行被打断（又转了）→ 回去排空新积压
-                    }
-                    break
+            job = scope.launch { runLoop() }
+        }
+    }
+
+    private suspend fun runLoop() {
+        var lastFrameMs = 0L
+        while (true) {
+            withFrameNanos { }  
+            val nowMs = SystemClock.uptimeMillis()
+            val dtMs = if (lastFrameMs == 0L) 16f else (nowMs - lastFrameMs).coerceIn(1L, 120L).toFloat()
+            lastFrameMs = nowMs
+
+            var step = 0f
+            var finished = false
+            synchronized(this@RotaryPipeline) {
+                if (phase == Phase.ACTIVE && nowMs - lastEmitMs >= IDLE_AFTER_MS) {
+                    phase = if (abs(vRate) >= GLIDE_MIN_VELOCITY) Phase.GLIDE else Phase.SETTLE
                 }
-                onSettled?.let { settle ->
-                    snapJob = scope.launch {
-                        delay(SNAP_DELAY_MS)
-                        settle()
+                when (phase) {
+                    Phase.ACTIVE -> {
+                        // 冠速前馈 + 位置伺服（差值只负责 1:1，不制造速度台阶）；瞬时项限幅
+                        val diff = target - applied
+                        val vDes = vRate + diff / (SERVO_TAU_MS / 1000f)
+                        val cap = maxOf(eventMag * SERVO_CAP_DETENTS_PER_SEC, SERVO_CAP_MIN)
+                        val vLim = if (abs(vDes) > abs(vRate) + cap) {
+                            sign(vDes) * (abs(vRate) + cap)
+                        } else {
+                            vDes
+                        }
+                        vApp += (vLim - vApp) * (1f - exp(-dtMs / VEL_TAU_MS))
+                        step = vApp * dtMs / 1000f
+                        applied += step
+                    }
+                    Phase.SETTLE -> {
+                        // 慢转/单格停手：纯伺服把剩余差值走完再停（不滑行）
+                        val vDes = (target - applied) / (SETTLE_TAU_MS / 1000f)
+                        vApp += (vDes - vApp) * (1f - exp(-dtMs / VEL_TAU_MS))
+                        step = vApp * dtMs / 1000f
+                        applied += step
+                        if (abs(target - applied) < 0.6f && abs(vApp) < STOP_VELOCITY) {
+                            applied = target
+                            vApp = 0f
+                            finished = true
+                        }
+                    }
+                    Phase.GLIDE -> {
+                        // 惯性：从当前实际速度指数衰减（起点与停手瞬间连续）
+                        vApp *= exp(-dtMs / GLIDE_TAU_MS)
+                        step = vApp * dtMs / 1000f
+                        applied += step
+                        target = applied  
+                        if (abs(vApp) < STOP_VELOCITY) {
+                            vApp = 0f
+                            finished = true
+                        }
                     }
                 }
             }
-        }
-    }
-
-    /** spline 衰减惯性：转冠再输入或滚到尽头即停 */
-    private suspend fun fling(v: Float) {
-        state.scroll {
-            var last = 0f
-            AnimationState(initialValue = 0f, initialVelocity = v)
-                .animateDecay(flingDecay) {
-                    val d = value - last
-                    last = value
-                    if (hasPending()) { cancelAnimation(); return@animateDecay }
-                    val applied = scrollBy(d)
-                    if (abs(d) > 0.5f && applied == 0f) cancelAnimation()
+            if (abs(step) > 0.01f) {
+                val consumed = dispatch(step)
+                if (abs(step) > 1f && consumed == 0f) {
+                    // 到边：丢弃未兑现位移并封印速度，避免反方向死区与滑行空转
+                    synchronized(this@RotaryPipeline) {
+                        applied = target
+                        vApp = 0f
+                        if (phase != Phase.ACTIVE) finished = true
+                    }
                 }
+            }
+            if (finished) {
+                // 收尾瞬间若恰有新事件进来（emit 见 job 仍活、未重启），续跑一轮消化它
+                val pending = synchronized(this@RotaryPipeline) { phase == Phase.ACTIVE }
+                if (!pending) break
+                finished = false
+            }
+        }
+        snapJob = scope.launch {
+            delay(SNAP_DELAY_MS)
+            RotaryScrollActivity.end(this@RotaryPipeline)
+            onSettled?.invoke()
         }
     }
-
-    fun hasPending(): Boolean = synchronized(this) { abs(pending) > 0.01f }
 }
 
-/** 表冠滚动停稳后，把中心线最近的可见项吸附到视口中央 */
+ 
 private suspend fun snapToNearestCenter(state: LazyListState) {
-    val info = state.layoutInfo
+    val info = com.netmusiclite.ui.m3e.listLayoutInfo(state)
     val mid = (info.viewportStartOffset + info.viewportEndOffset) / 2f
     val target = info.visibleItemsInfo.minByOrNull {
         abs(it.offset + it.size / 2f - mid)
@@ -196,76 +276,268 @@ private suspend fun snapToNearestCenter(state: LazyListState) {
     if (abs(delta) > 1f) state.animateScrollBy(delta, ROTARY_SNAP_SPEC)
 }
 
-/** 系统滚轮刻度换算的像素系数（API 26+，本项目 minSdk 26 直取） */
-private fun wheelScalePx(context: android.content.Context): Float =
-    ViewConfiguration.get(context).scaledVerticalScrollFactor
+ 
+internal fun wheelScalePx(context: android.content.Context): Float =
+    androidx.core.view.ViewConfigurationCompat.getScaledVerticalScrollFactor(
+        ViewConfiguration.get(context), context,
+    ).takeIf { it.isFinite() && it > 0f } ?: (48f * context.resources.displayMetrics.density)
 
-/** onUserInput：任何非零表冠增量进管道前回调（歌词页用它暂停自动跟随），不参与 pipeline remember key */
+ 
+// Lyrics use a plain LazyColumn even on native Wear. It has no Wear scaffold rotary handler.
+internal fun Modifier.lyricRotary(state: LazyListState, onInput: () -> Unit): Modifier =
+    rotaryPipeline(state, 0.4f, onInput, onSettled = { snapToNearestCenter(state) })
+
+internal fun shouldUseNativeWearRotary(sdkInt: Int, isXiaomi: Boolean): Boolean =
+    sdkInt >= 26 && !isXiaomi
+
+internal fun Modifier.observeRotaryInput(onInput: () -> Unit): Modifier = composed {
+    val callback = rememberUpdatedState(onInput)
+    Modifier
+        .onPreRotaryScrollEvent { event ->
+            if (event.verticalScrollPixels != 0f) callback.value()
+            false
+        }
+        .pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Main)
+                    if (event.type != PointerEventType.Scroll) continue
+                    val dy = event.changes.fold(0f) { sum, change -> sum + change.scrollDelta.y }
+                    if (dy != 0f) callback.value()
+                }
+            }
+        }
+}
+
+internal fun Modifier.nativeWearRotaryScrollable(
+    state: ScrollableState,
+    hapticFeedback: Boolean = true,
+): Modifier = composed {
+    if (!ROTARY_ENABLED) return@composed rotaryDisabled()
+    val focusRequester = remember { FocusRequester() }
+    val behavior = RotaryScrollableDefaults.behavior(
+        scrollableState = state,
+        hapticFeedbackEnabled = hapticFeedback,
+    )
+    key(RotaryTuning.listReversed) {
+        this
+            .requestFocusOnHierarchyActive()
+            .rotaryScrollable(
+                behavior = behavior,
+                focusRequester = focusRequester,
+                reverseDirection = RotaryTuning.listReversed,
+            )
+    }
+}
+
 fun Modifier.rotaryList(
     state: LazyListState,
-    sensitivity: Float = ROTARY_SENSITIVITY,
+    sensitivity: Float = effectiveRotarySensitivity(),
     snap: Boolean = false,
     onUserInput: (() -> Unit)? = null,
+): Modifier {
+    // 小米 / API < 26：与改动前完全一致的原自研平滑管道（不挂原生 rotary）。
+    if (!com.netmusiclite.data.DeviceCompat.useNativeWearRotary) {
+        return rotaryPipeline(
+            state = state,
+            sensitivity = sensitivity,
+            onUserInput = onUserInput,
+            onSettled = if (snap) {
+                { snapToNearestCenter(state) }
+            } else null,
+            haptic = true,
+        )
+    }
+    // 非小米 M3E：经典 LazyListState 是空挂，真实列表由 NativeList 内部的原生节点驱动，
+    // 外层不能再挂外层原生 rotary（否则 pre 消费会截杀内层事件并驱动空挂 state）。
+    if (com.netmusiclite.data.AppearancePrefs.isM3e) return this
+    // 非小米经典主题：原生驱动真实 LazyListState，未消费输入由自研管道兜底。
+    return this
+        .nativeWearRotaryScrollable(state)
+        .rotaryActivityFallback(
+            state = state,
+            sensitivity = sensitivity,
+            onUserInput = onUserInput,
+            haptic = true,
+        )
+}
+
+fun Modifier.rotaryScrollableState(
+    state: ScrollableState,
+    sensitivity: Float = effectiveRotarySensitivity(),
+    onUserInput: (() -> Unit)? = null,
+    haptic: Boolean = true,
+): Modifier {
+    if (!com.netmusiclite.data.DeviceCompat.useNativeWearRotary) {
+        return rotaryPipeline(
+            state = state,
+            sensitivity = sensitivity,
+            onUserInput = onUserInput,
+            onSettled = null,
+            haptic = haptic,
+        )
+    }
+    return this
+        .nativeWearRotaryScrollable(state)
+        .rotaryActivityFallback(state, sensitivity, onUserInput, haptic)
+}
+
+fun Modifier.rotaryActivityFallback(
+    state: ScrollableState,
+    sensitivity: Float = effectiveRotarySensitivity(),
+    onUserInput: (() -> Unit)? = null,
+    haptic: Boolean = true,
+): Modifier = composed {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val wheelPx = remember(context) { wheelScalePx(context) }
+    if (LocalClassicIsPreviewLayer.current) return@composed this
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val inputCallback = rememberUpdatedState(onUserInput)
+    val pipeline = remember(state, sensitivity) {
+        RotaryPipeline(
+            state = state,
+            scope = scope,
+            dispatch = { delta ->
+                if (state is LazyListState) {
+                    state.adaptiveDispatchRawDelta(delta)
+                } else {
+                    state.dispatchRawDelta(delta)
+                }
+            },
+            onSettled = null,
+        )
+    }
+    val handle: (Float) -> Boolean = remember(pipeline, lifecycle, haptic) {
+        fun(raw: Float): Boolean {
+            if (!raw.isFinite() || raw == 0f || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+            inputCallback.value?.invoke()
+            if (haptic) AppHaptics.crownDetent(raw)
+            pipeline.emit(raw * sensitivity * RotaryTuning.scrollFactor)
+            return true
+        }
+    }
+    LifecycleResumeEffect(pipeline, handle) {
+        RotaryFallback.register(pipeline, handle)
+        onPauseOrDispose {
+            RotaryFallback.unregister(pipeline)
+            pipeline.stop()
+        }
+    }
+    this.pointerInput(pipeline, handle, wheelPx) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Final)
+                if (event.type == PointerEventType.Press) pipeline.stop()
+                if (event.type != PointerEventType.Scroll || event.changes.any { it.isConsumed }) continue
+                val dy = event.changes.fold(0f) { sum, change -> sum + change.scrollDelta.y }
+                if (handle(dy * wheelPx)) event.changes.forEach { it.consume() }
+            }
+        }
+    }
+}
+
+private fun Modifier.rotaryPipeline(
+    state: ScrollableState,
+    sensitivity: Float,
+    onUserInput: (() -> Unit)?,
+    onSettled: (suspend () -> Unit)?,
+     
+    haptic: Boolean = true,
 ): Modifier {
     if (!ROTARY_ENABLED) return rotaryDisabled()
     return composed {
         val scope = rememberCoroutineScope()
         val context = LocalContext.current
         val wheelPx = remember(context) { wheelScalePx(context) }
-        val flingDecay = rememberSplineBasedDecay<Float>()
+        if (LocalClassicIsPreviewLayer.current) return@composed this
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
         val inputCallback = rememberUpdatedState(onUserInput)
-        val pipeline = remember(state, sensitivity, snap) {
+        val settledCallback = rememberUpdatedState(onSettled)
+        val pipeline = remember(state, sensitivity) {
             RotaryPipeline(
-                scope = scope,
                 state = state,
-                flingDecay = flingDecay,
-                onSettled = if (snap) {
-                    { snapToNearestCenter(state) }
-                } else null,
+                scope = scope,
+                dispatch = { delta ->
+                    if (state is LazyListState) {
+                        state.adaptiveDispatchRawDelta(delta)
+                    } else {
+                        state.dispatchRawDelta(delta)
+                    }
+                },
+                onSettled = { settledCallback.value?.invoke() },
             )
         }
-        this
-            .onRotaryScrollEvent { e ->
-                if (e.verticalScrollPixels != 0f) {
-                    inputCallback.value?.invoke()
-                    NcmHaptics.crownDetent(e.verticalScrollPixels)
-                }
-                pipeline.emit(e.verticalScrollPixels * sensitivity)
-                true
+        val handle: (Float) -> Boolean = remember(pipeline, lifecycle, haptic) {
+            fun(raw: Float): Boolean {
+                if (!raw.isFinite() || raw == 0f || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+                inputCallback.value?.invoke()
+                if (haptic) AppHaptics.crownDetent(raw)
+                pipeline.emit(raw * sensitivity * RotaryTuning.scrollFactor)
+                return true
             }
-            .pointerInput(pipeline) {
+        }
+        LifecycleResumeEffect(pipeline, handle) {
+            RotaryFallback.register(pipeline, handle)
+            onPauseOrDispose {
+                RotaryFallback.unregister(pipeline)
+                pipeline.stop()
+            }
+        }
+        this
+            .onRotaryScrollEvent { event ->
+                // AndroidComposeView 取了 -AXIS_SCROLL。小米列表以搜索页的 Activity 原始轴为准。
+                val px = event.verticalScrollPixels
+                handle(if (AppHaptics.isXiaomi) -px else px)
+            }
+            .pointerInput(handle, wheelPx) {
                 awaitPointerEventScope {
                     while (true) {
-                        val e = awaitPointerEvent(PointerEventPass.Initial)
-                        if (e.type == PointerEventType.Scroll) {
-                            val dy = e.changes.fold(0f) { a, c -> a + c.scrollDelta.y }
-                            if (dy != 0f) {
-                                e.changes.forEach { it.consume() }
-                                inputCallback.value?.invoke()
-                                val raw = dy * wheelPx
-                                NcmHaptics.crownDetent(raw)
-                                pipeline.emit(raw * sensitivity)
-                            }
-                        }
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type == PointerEventType.Press) pipeline.stop()
+                        if (event.type != PointerEventType.Scroll || event.changes.any { it.isConsumed }) continue
+                        val dy = event.changes.fold(0f) { sum, change -> sum + change.scrollDelta.y }
+                        if (handle(dy * wheelPx)) event.changes.forEach { it.consume() }
                     }
                 }
             }
     }
 }
 
-/**
- * 自由表冠回调（音量等非列表场景）。
- * onDelta 拿原始像素增量（双通道已统一为像素口径）；震动由调用方按速度分级。
- */
-fun Modifier.rotaryCustom(onDelta: (Float) -> Unit): Modifier {
+enum class RotaryScope { List, Volume }
+
+fun Modifier.rotaryCustom(
+    scope: RotaryScope = RotaryScope.List,
+    onDelta: (Float) -> Unit,
+): Modifier {
     if (!ROTARY_ENABLED) return rotaryDisabled()
     return composed {
         val context = LocalContext.current
         val wheelPx = remember(context) { wheelScalePx(context) }
+        if (LocalClassicIsPreviewLayer.current) return@composed this
+        val deltaState = rememberUpdatedState(onDelta)
+        val signNow = {
+            if (scope == RotaryScope.Volume) RotaryTuning.volumeSign else RotaryTuning.scrollFactor
+        }
+        // 兜底：同 rotaryList —— 焦点链拿不到表冠时由 Activity 转发（不参与 pointerInput key）
+        val fbToken = remember { Any() }
+        LifecycleResumeEffect(fbToken, scope) {
+            RotaryFallback.register(fbToken) { raw ->
+                if (raw == 0f) {
+                    false
+                } else {
+                    AppHaptics.crownDetent(raw)
+                    
+                    deltaState.value(raw * signNow())
+                    true
+                }
+            }
+            onPauseOrDispose { RotaryFallback.unregister(fbToken) }
+        }
         this
             .onRotaryScrollEvent { e ->
-                if (e.verticalScrollPixels != 0f) NcmHaptics.crownDetent(e.verticalScrollPixels)
-                onDelta(e.verticalScrollPixels)
+                if (e.verticalScrollPixels != 0f) AppHaptics.crownDetent(e.verticalScrollPixels)
+                onDelta(e.verticalScrollPixels * signNow())
                 true
             }
             .pointerInput(onDelta) {
@@ -277,8 +549,8 @@ fun Modifier.rotaryCustom(onDelta: (Float) -> Unit): Modifier {
                             if (dy != 0f) {
                                 e.changes.forEach { it.consume() }
                                 val raw = dy * wheelPx
-                                NcmHaptics.crownDetent(raw)
-                                onDelta(raw)
+                                AppHaptics.crownDetent(raw)
+                                onDelta(raw * signNow())
                             }
                         }
                     }

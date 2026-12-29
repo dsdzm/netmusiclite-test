@@ -2,10 +2,6 @@ package com.netmusiclite.data
 
 import android.content.Context
 
-/**
- * 搜索历史：SharedPreferences 本地存储，最新在前、去重、最多 10 条。
- * 会话级仅内存不合适（历史需要跨启动），直接落盘。
- */
 object SearchHistoryStore {
     private const val FILE = "search_history"
     private const val KEY = "keywords"

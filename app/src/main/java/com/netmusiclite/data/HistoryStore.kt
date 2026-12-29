@@ -5,12 +5,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import java.io.File
 
-/**
- * 最近播放 + 本地听歌统计：load 即记录（去重置顶，上限 100 条展示，json 落盘）。
- * 另维护每首歌的本地累计次数与首次播放时间（stats 随 json 持久化，
- * 不随展示列表裁剪丢失）——歌曲百科的「听歌数据」在服务端排行（top1000）没覆盖到时，
- * 以「本机播放」名义展示这份独立计数（口径 = 起播即 +1，与服务端打卡不同源，勿混用）。
- */
 object HistoryStore {
     private var file: File? = null
     private val lock = Any()
@@ -75,10 +69,10 @@ object HistoryStore {
         }
     }
 
-    /** 本地累计次数（无记录为 0） */
+     
     fun playCountOf(id: Long): Int = counts[id] ?: 0
 
-    /** 本地首次播放时间（无记录为 null） */
+     
     fun firstTsOf(id: Long): Long? = firstTs[id]
 
     fun clear() {

@@ -3,27 +3,26 @@ package com.netmusiclite.data
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 
-/**
- * 把系统/通知下发的 Player 命令翻译回 [PlayerEngine] 的业务动作。
- *
- * 为什么不能直接让 Media3 / PlayerNotificationManager 操作 ExoPlayer：
- * NetMusicLite 的队列、播放模式、一起听协调全在 PlayerEngine 里，而 ExoPlayer
- * 每次只 `setMediaItem` 载入**一首**（见 `PlayerEngine.load`），直接
- * `seekToNextMediaItem()` 只会原地不动。
- *
- * 使用方：
- *  - [MusicSessionService]：系统媒体界面的 Media3 会话
- *  - [PlaybackService]：Wear OS 的 PlayerNotificationManager
- */
-internal class EnginePlayer(delegate: Player) : ForwardingPlayer(delegate) {
+/** Routes Media3 and Wear notification controls through the business queue. */
+internal class EnginePlayer(
+    delegate: Player,
+    private val source: PlaybackCommandSource = PlaybackCommandSource.MEDIA3,
+) : ForwardingPlayer(delegate) {
 
-    override fun play() = PlayerEngine.playAction()
+    override fun play() {
+        android.util.Log.i("PlayDiag", "media3 session play request")
+        PlayerEngine.playAction(source)
+    }
 
-    override fun pause() = PlayerEngine.pauseAction()
+    override fun pause() = PlayerEngine.pauseAction(source)
 
-    /** 系统可能直接写 playWhenReady（媒体键/局域网控制器），同样走业务路径 */
     override fun setPlayWhenReady(playWhenReady: Boolean) {
-        if (playWhenReady) play() else pause()
+        android.util.Log.i("PlayDiag", "media3 session setPlayWhenReady=$playWhenReady")
+        if (playWhenReady) {
+            PlayerEngine.playAction(source)
+        } else {
+            PlayerEngine.pauseAction(source)
+        }
     }
 
     override fun seekTo(positionMs: Long) = PlayerEngine.seekTo(positionMs)
@@ -34,18 +33,35 @@ internal class EnginePlayer(delegate: Player) : ForwardingPlayer(delegate) {
     override fun seekToNextMediaItem() = PlayerEngine.next()
     override fun seekToPreviousMediaItem() = PlayerEngine.prev()
 
-    /** 系统媒体面板的关闭键：与平台会话的 onStop 保持一致，只暂停不销毁会话 */
-    override fun stop() = PlayerEngine.pauseAction()
+    override fun getRepeatMode(): Int = when (PlayerEngine.playMode) {
+        PlayMode.SINGLE -> Player.REPEAT_MODE_ONE
+        PlayMode.LOOP, PlayMode.SHUFFLE, PlayMode.HEART -> Player.REPEAT_MODE_ALL
+    }
 
-    /**
-     * 追加「上/下一首」命令位：ExoPlayer 里始终只有一首歌（队列在 PlayerEngine），
-     * 默认命令集不含这几个位，系统 UI / 通知就不会画出切歌按钮。
-     */
+    override fun setRepeatMode(repeatMode: Int) {
+        val target = when (repeatMode) {
+            Player.REPEAT_MODE_ONE -> PlayMode.SINGLE
+            else -> if (PlayerEngine.playMode == PlayMode.SINGLE) PlayMode.LOOP else PlayerEngine.playMode
+        }
+        PlayerEngine.setMode(target)
+    }
+
+    override fun getShuffleModeEnabled(): Boolean = PlayerEngine.playMode == PlayMode.SHUFFLE
+
+    override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {
+        val target = if (shuffleModeEnabled) PlayMode.SHUFFLE else PlayMode.LOOP
+        PlayerEngine.setMode(target)
+    }
+
+    override fun stop() = PlayerEngine.pauseAction(source)
+
     override fun getAvailableCommands(): Player.Commands =
         super.getAvailableCommands().buildUpon()
             .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
             .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
             .add(Player.COMMAND_SEEK_TO_NEXT)
             .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+            .add(Player.COMMAND_SET_REPEAT_MODE)
+            .add(Player.COMMAND_SET_SHUFFLE_MODE)
             .build()
 }

@@ -11,7 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** 睡眠定时模式 */
+ 
 enum class SleepMode(val label: String) {
     OFF("关闭定时"),
     MIN15("15 分钟后暂停"),
@@ -20,12 +20,6 @@ enum class SleepMode(val label: String) {
     END_OF_SONG("播完本歌暂停"),
 }
 
-/**
- * 睡眠定时器：
- * - 分钟模式：每秒倒数，最后 10 秒播放器音量渐弱（ExoPlayer 私有音量，不动系统音量），到点 pauseAction()
- * - 播完本歌模式：armEndOfSong() 挂标志，PlayerEngine 在 onCompletion 回调询问 consumeEndOfSong()
- * 到点统一走 pauseAction()：自动存进度 + 上报收听时长 + 回写 MediaSession，与手动暂停完全同路径
- */
 object SleepTimer {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var job: Job? = null
@@ -69,15 +63,15 @@ object SleepTimer {
         }
     }
 
-    /** 分钟模式到点：渐弱结束 → 暂停（与手动暂停同路径） */
+     
     fun finish() {
         PlayerEngine.restorePlayerVolume()
-        PlayerEngine.pauseAction()
+        PlayerEngine.pauseAction(PlaybackCommandSource.SLEEP_TIMER)
         mode = SleepMode.OFF
         remainingSec = 0
     }
 
-    /** 播完本歌模式：completion 回调询问后消费标志 */
+     
     fun consumeEndOfSong(): Boolean {
         if (!endOfSongArmed) return false
         endOfSongArmed = false

@@ -1,4 +1,6 @@
 package com.netmusiclite.ui.nav
+import com.netmusiclite.data.CrashLogger
+import com.netmusiclite.ui.components.pressStretch
 
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -13,30 +15,29 @@ import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
 import androidx.navigation.NavOptionsBuilder
 
-/** How the destination should enter, based on the control that opened it. */
+ 
 enum class NavMotionKind {
     Pill,
     Circle,
     Directional,
 
-    /**
-     * 滑动来源：由横向/纵向手势发起的导航（左划进播放页、左划进歌词页、下滑进评论页、
-     * 栈底右滑回主页等）。
-     *
-     * ★ 2026-10-01 用户要求：「所有涉及点击的场景切换换成缩放动画，滑动切换不变」。
-     *   缩放与滑动必须按**来源**分派，不能按枚举值的名字 —— 旧代码里 `Directional`
-     *   同时被「点击」和「滑动」两拨调用方使用（HomeScreen 左划、PlayerScreen 左划/下滑
-     *   都是 Directional），按名字改渲染层必然误伤。故把「滑动」独立成 Slide：
-     *   只有 Slide 走滑动转场，其余（Pill / Circle / Directional）一律走统一缩放。
-     */
+    
+
     Slide,
+
+    
+
+    SlideV,
     ;
 
-    /** 是否滑动来源 —— 只有 [Slide] 保留「传送带」滑动转场，其余一律缩放。 */
-    val isSwipe: Boolean get() = this == Slide
+     
+    val isSwipe: Boolean get() = this == Slide || this == SlideV
+
+     
+    val isVertical: Boolean get() = this == SlideV
 }
 
-/** Origin is stored as a fraction of the NavHost viewport, so it survives size and density changes. */
+ 
 data class NavMotionSpec(
     val kind: NavMotionKind,
     val originX: Float = 0.5f,
@@ -48,21 +49,58 @@ data class NavMotionSpec(
     )
 }
 
-/**
- * Tracks the current NavHost viewport and carries source metadata only for the synchronous
- * navigation started by that source click. Destination metadata is saved on its back-stack
- * entry, so pop transitions can reverse the same motion later.
- */
 object TransitionCoordinator {
-    private const val KIND_KEY = "wm_nav_motion_kind"
-    private const val ORIGIN_X_KEY = "wm_nav_motion_origin_x"
-    private const val ORIGIN_Y_KEY = "wm_nav_motion_origin_y"
-    private const val GESTURE_POP_KEY = "wm_nav_gesture_pop"
-    private const val GESTURE_EXIT_MS_KEY = "wm_nav_gesture_pop_exit_ms"
+    private data class EntryMotionState(
+        var spec: NavMotionSpec = NavMotionSpec(NavMotionKind.Directional),
+        var gesturePop: Boolean = false,
+        var gestureExitMs: Int = 220,
+        var instant: Boolean = false,
+    )
+
+    private const val MAX_TRACKED_ENTRIES = 64
+
+    
+
+    private val entryStates = object : LinkedHashMap<String, EntryMotionState>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, EntryMotionState>?): Boolean =
+            size > MAX_TRACKED_ENTRIES
+    }
+
+    private fun stateFor(entry: NavBackStackEntry): EntryMotionState =
+        synchronized(entryStates) {
+            entryStates.getOrPut(entry.id) { EntryMotionState() }
+        }
+
+    
+
+    private const val TAP_FRESH_MS = 1000L
+    private var tapX = 0.5f
+    private var tapY = 0.5f
+    private var tapAtMs = 0L
 
     private var hostCoordinates: LayoutCoordinates? = null
     private var armedSpec: NavMotionSpec? = null
     private var navController: NavHostController? = null
+
+     
+    fun noteTap(x: Float, y: Float) {
+        tapX = x.normalizedFraction()
+        tapY = y.normalizedFraction()
+        tapAtMs = android.os.SystemClock.uptimeMillis()
+    }
+
+    
+
+    fun markTapFresh() {
+        if (tapAtMs != 0L) tapAtMs = android.os.SystemClock.uptimeMillis()
+    }
+
+     
+    fun freshTapOrigin(): Pair<Float, Float>? {
+        if (tapAtMs == 0L) return null
+        if (android.os.SystemClock.uptimeMillis() - tapAtMs > TAP_FRESH_MS) return null
+        return tapX to tapY
+    }
 
     fun updateViewport(coordinates: LayoutCoordinates) {
         hostCoordinates = coordinates.takeIf { it.isAttached }
@@ -80,7 +118,7 @@ object TransitionCoordinator {
         }
     }
 
-    /** Builds a spec from the center of a source control in the current NavHost viewport. */
+     
     fun specFromSource(kind: NavMotionKind, source: LayoutCoordinates?): NavMotionSpec {
         if (kind == NavMotionKind.Directional) return NavMotionSpec(NavMotionKind.Directional)
         val host = hostCoordinates
@@ -104,7 +142,7 @@ object TransitionCoordinator {
         }.getOrElse { NavMotionSpec(NavMotionKind.Directional) }
     }
 
-    /** Arms an exact source spec while the click callback runs; a navigation consumes it once. */
+     
     fun <T> withSource(kind: NavMotionKind, source: LayoutCoordinates?, action: () -> T): T {
         val previous = armedSpec
         armedSpec = specFromSource(kind, source)
@@ -122,71 +160,68 @@ object TransitionCoordinator {
         return spec.normalized()
     }
 
-    fun write(entry: NavBackStackEntry, spec: NavMotionSpec) {
+    fun write(entry: NavBackStackEntry, spec: NavMotionSpec, instant: Boolean = false) {
         val stable = spec.normalized()
-        entry.savedStateHandle[KIND_KEY] = stable.kind.name
-        entry.savedStateHandle[ORIGIN_X_KEY] = stable.originX
-        entry.savedStateHandle[ORIGIN_Y_KEY] = stable.originY
-        entry.savedStateHandle.remove<Boolean>(GESTURE_POP_KEY)
+        synchronized(entryStates) {
+            val s = entryStates.getOrPut(entry.id) { EntryMotionState() }
+            s.spec = stable
+            s.gesturePop = false
+            s.instant = instant
+        }
     }
 
-    fun read(entry: NavBackStackEntry): NavMotionSpec {
-        val kind = runCatching {
-            NavMotionKind.valueOf(entry.savedStateHandle.get<String>(KIND_KEY) ?: "")
-        }.getOrDefault(NavMotionKind.Directional)
-        return NavMotionSpec(
-            kind = kind,
-            originX = entry.savedStateHandle.get<Float>(ORIGIN_X_KEY) ?: 0.5f,
-            originY = entry.savedStateHandle.get<Float>(ORIGIN_Y_KEY) ?: 0.5f,
-        ).normalized()
-    }
+    
+
+    fun currentSpec(): NavMotionSpec? =
+        navController?.currentBackStackEntry?.let { read(it) }
+
+    fun read(entry: NavBackStackEntry): NavMotionSpec =
+        synchronized(entryStates) {
+            entryStates[entry.id]?.spec ?: NavMotionSpec(NavMotionKind.Directional)
+        }.normalized()
 
     fun isGesturePop(entry: NavBackStackEntry): Boolean =
-        entry.savedStateHandle.get<Boolean>(GESTURE_POP_KEY) == true
+        synchronized(entryStates) { entryStates[entry.id]?.gesturePop == true }
 
-    /**
-     * 手势返回旗标的一次性清理。
-     *
-     * 正常手势返回 pop 掉的页面会离开返回栈，旗标挂着也无妨；但**栈底右滑**走的是
-     * 「前进导航到主页」，被滑出的页面（栈底）仍留在栈里 —— 旗标一直挂着，
-     * 下次它自己被 pop 时会被误判成手势返回（NavHost 只做淡出、页面原地不动）。
-     * 所以页面重新入场时要把旗标清掉。
-     */
+    fun isInstant(entry: NavBackStackEntry): Boolean =
+        synchronized(entryStates) { entryStates[entry.id]?.instant == true }
+
     fun clearGesturePop(entry: NavBackStackEntry) {
-        entry.savedStateHandle.remove<Boolean>(GESTURE_POP_KEY)
-        entry.savedStateHandle.remove<Int>(GESTURE_EXIT_MS_KEY)
+        synchronized(entryStates) {
+            entryStates[entry.id]?.let {
+                it.gesturePop = false
+                it.gestureExitMs = 220
+            }
+        }
     }
 
-    /** 手势返回的滑出/入场时长（松手时按拖拽末速度折算；未武装时默认 220ms） */
+     
     fun gesturePopExitMs(entry: NavBackStackEntry): Int =
-        entry.savedStateHandle.get<Int>(GESTURE_EXIT_MS_KEY) ?: 220
+        synchronized(entryStates) { entryStates[entry.id]?.gestureExitMs ?: 220 }
 
-    /**
-     * Marks the page being popped as already following a custom finger-tracked swipe. NavHost
-     * then avoids adding a second translation over that page's own SwipeBackFader animation.
-     * exitDurationMs 同时落到该 back-stack entry 上，供 popEnter/popExit 转场读取对齐时长。
-     */
     fun <T> withGesturePop(exitDurationMs: Int, action: () -> T): T {
+        CrashLogger.step("gesture pop ${exitDurationMs}ms")
         val controller = navController
         val outgoing = controller?.currentBackStackEntry
         if (outgoing != null) {
-            outgoing.savedStateHandle[GESTURE_POP_KEY] = true
-            outgoing.savedStateHandle[GESTURE_EXIT_MS_KEY] = exitDurationMs
+            synchronized(entryStates) {
+                val s = entryStates.getOrPut(outgoing.id) { EntryMotionState() }
+                s.gesturePop = true
+                s.gestureExitMs = exitDurationMs
+            }
         }
         return try {
             action()
         } finally {
             if (outgoing != null && controller?.currentBackStackEntry === outgoing) {
-                outgoing.savedStateHandle.remove<Boolean>(GESTURE_POP_KEY)
+                synchronized(entryStates) {
+                    entryStates[outgoing.id]?.gesturePop = false
+                }
             }
         }
     }
 }
 
-/**
- * A click modifier for bespoke navigation controls. It preserves the normal click semantics
- * while exposing the control's measured center to the transition coordinator.
- */
 fun Modifier.navMotionSource(
     kind: NavMotionKind,
     interactionSource: MutableInteractionSource? = null,
@@ -197,20 +232,39 @@ fun Modifier.navMotionSource(
     val source = interactionSource ?: remember { MutableInteractionSource() }
     this
         .onGloballyPositioned { coordinates.value = it }
+        .pressStretch(interactionSource = source)
         .clickable(interactionSource = source, indication = indication) {
             TransitionCoordinator.withSource(kind, coordinates.value, onNavigate)
         }
 }
 
-/** Navigates and persists the source motion on the newly-created destination entry. */
 fun NavHostController.navigateWithMotion(
     route: String,
     spec: NavMotionSpec? = null,
+    force: Boolean = false,
+    instant: Boolean = false,
     builder: NavOptionsBuilder.() -> Unit = {},
-) {
-    val stableSpec = (spec ?: TransitionCoordinator.consumeArmedOrDirectional()).normalized()
-    navigate(route, builder)
-    currentBackStackEntry?.let { TransitionCoordinator.write(it, stableSpec) }
+): Boolean {
+    if (!NavGuard.acquire("nav → $route", force)) return false
+    val requested = (spec ?: TransitionCoordinator.consumeArmedOrDirectional()).normalized()
+    val slide = route.startsWith("baike/") || route == Routes.ABOUT ||
+        (!com.netmusiclite.data.AppearancePrefs.isM3e && route.startsWith("artist/"))
+    val base = if (slide) NavMotionSpec(NavMotionKind.Slide) else requested
+    
+    //   和控件中心采集；滑动来源不缩放（传送带），无需原点。超窗旧触点已在
+    //   freshTapOrigin 内回退 null → 保留 base 自带原点（控件中心 / 屏幕正中）。
+    val tap = if (base.kind.isSwipe) null else TransitionCoordinator.freshTapOrigin()
+    val stableSpec = if (tap != null) base.copy(originX = tap.first, originY = tap.second) else base
+    val navigated = runCatching { navigate(route, builder) }
+        .onFailure {
+            NavGuard.release()
+            CrashLogger.step("nav failed → $route: ${it.javaClass.simpleName}: ${it.message}")
+        }
+        .isSuccess
+    if (!navigated) return false
+    currentBackStackEntry?.let { TransitionCoordinator.write(it, stableSpec, instant = instant) }
+    CrashLogger.step("nav → $route (${stableSpec.kind.name})")
+    return true
 }
 
 private fun Float.normalizedFraction(): Float =

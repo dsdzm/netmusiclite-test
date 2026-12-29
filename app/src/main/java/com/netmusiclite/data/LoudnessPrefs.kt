@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.mutableStateOf
 
-/** Persisted preference for PCM loudness normalization. */
+ 
 object LoudnessPrefs {
     private const val PREFS_NAME = "ncm_loudness"
     private const val KEY_ENABLED = "enabled"

@@ -1,32 +1,76 @@
 package com.netmusiclite.ui.nav
 
+object PlayerRouteRequest {
+    val state = androidx.compose.runtime.mutableStateOf(0L)
+
+    fun request() {
+        state.value += 1L
+    }
+}
+
 object Routes {
     const val LOGIN_QR = "login/qr"
+     
+    const val PHONE_LOGIN = "login/phone"
+
+    
+
+    const val GUIDE_THEME = "guide/theme"
+
+    
+
+    const val GUIDE_QUICK = "guide/quick"
+
+     
+    const val GUIDE = "guide"
+    const val GUIDE_DONATE = "guide/donate"
+    
+
+    const val GUIDE_SHAPE = "guide/shape"
+
+    
+
+    const val SURVEY = "survey"
+
     const val HOME = "home"
     const val SEARCH = "search"
-    /** 带预填关键词的搜索 */
+     
     const val SEARCH_Q = "search?q={q}"
     fun searchQ(q: String): String {
         val enc = java.net.URLEncoder.encode(q, "UTF-8")
         return "search?q=$enc"
     }
-    const val DAILY_RECOMMEND = "daily_recommend"
-    /** 个性化推荐：推荐歌单 + 推荐新歌（主页入口） */
     const val RECOMMEND = "recommend"
-    /** 官方排行榜（/api/toplist，64 个榜单；点进去复用歌单详情页） */
     const val TOPLIST = "toplist"
+    const val DAILY_RECOMMEND = "daily_recommend"
     const val LIKED_SONGS = "liked_songs"
+     
+    const val CLOUD = "cloud"
     const val MY_PLAYLISTS = "my_playlists"
     const val LOCAL_MUSIC = "local_music"
+     
+    const val LOCAL_IMPORT = "local_music/import"
+    
+
+    const val LOCAL_GROUP = "local_music/group/{groupKey}"
+    fun localGroup(key: String) = "local_music/group/$key"
+    const val RECOGNIZE = "recognize"
     const val PRIVATE_ROAM = "private_roam"
     const val FRIENDS = "friends"
     const val SETTINGS = "settings"
     const val PLAY_HISTORY = "play_history"
     const val DOWNLOAD_MGR = "download_manager"
     const val QUALITY = "settings/quality"
+     
+    const val EQUALIZER = "settings/equalizer"
+     
+    const val GESTURE = "settings/gesture"
 
     const val USER_DETAIL = "user/{userId}"
     fun userPage(id: Long) = "user/$id"
+     
+    const val USER_RELATION = "user_relation/{uid}/{fans}"
+    fun userRelation(uid: Long, fans: Boolean) = "user_relation/$uid/${if (fans) 1 else 0}"
     const val RECORD = "record"
     const val SLEEP_TIMER = "sleep_timer"
 
@@ -37,11 +81,11 @@ object Routes {
 
     const val ARTIST_DETAIL = "artist/{artistId}"
 
-    /** 艺人乐迷团（帖子流：可点赞、可进帖子看评论/发评论） */
+     
     const val ARTIST_FANS = "artist_fans/{artistId}"
     fun artistDetail(id: Long) = "artist/$id"
 
-    /** 乐迷团帖子详情（帖子 + 评论 + 发评论）；帖子本体走 FanPostBus 内存交接，不带路由参数 */
+     
     const val FAN_POST = "fan_post"
 
     const val COMMENTS = "comments/{songId}"
@@ -61,19 +105,40 @@ object Routes {
     const val FRIEND_CHAT = "friend_chat/{friendId}"
     fun friendChat(id: Long) = "friend_chat/$id"
 
-    /** 私信会话列表（最近联系人） */
+     
     const val MESSAGES = "messages"
+     
+    const val ARTIST_MESSAGES = "artist_messages"
 
-    /** 分享当前歌曲 → 好友选择 */
+     
     const val SHARE_PICK = "share_pick"
 
-    /** 主题设置：明暗模式 / 自动取色 / 种子色 / 背景与玻璃材质（2026-10-01 合并了原「背景与玻璃」页） */
+     
     const val THEME = "settings/theme"
+    
+
+    const val LYRIC_SETTINGS = "settings/theme/lyrics"
+     
+    const val GALLERY = "settings/theme/gallery"
+    
+
+    const val SHAPE = "settings/shape"
+    
+
+    const val ROTARY = "settings/rotary"
     const val DISCLAIMER = "settings/disclaimer"
+     
+    const val CODE_REFERENCES = "settings/about/code"
     const val ABOUT = "settings/about"
+     
+     
+    const val DONATE = "settings/donate"
     const val CONSENT = "consent"
     const val ACCOUNT = "settings/account"
-    const val CACHE_CLEAN = "settings/cache"
+     
+    const val ACCOUNT_SECURITY = "settings/account/security"
     const val SWITCH_ACCOUNT = "settings/switch_account"
     const val ADD_ACCOUNT_QR = "settings/add_account_qr"
+     
+    const val ADD_ACCOUNT_PHONE = "settings/add_account_phone"
 }

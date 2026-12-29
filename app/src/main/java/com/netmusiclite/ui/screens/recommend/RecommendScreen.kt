@@ -27,13 +27,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
-import com.netmusiclite.data.NcmApi
+import com.netmusiclite.data.MusicGateway
 import com.netmusiclite.data.PageCache
 import com.netmusiclite.data.PlayerEngine
 import com.netmusiclite.data.PlaylistItem
 import com.netmusiclite.data.Song
 import com.netmusiclite.ui.components.CenterHint
-import com.netmusiclite.ui.components.NcmIcons
+import com.netmusiclite.ui.components.AppIcons
 import com.netmusiclite.ui.components.PlaylistCard
 import com.netmusiclite.ui.components.PlaylistCollectButton
 import com.netmusiclite.ui.components.PlaylistSectionHeader
@@ -87,7 +87,7 @@ fun RecommendScreen(nav: NavHostController) {
             item(key = "playlist_header") {
                 PlaylistSectionHeader("推荐歌单", playlists.size) {
                     Icon(
-                        NcmIcons.Refresh,
+                        AppIcons.Refresh,
                         contentDescription = "换一批歌单",
                         tint = if (playlistsLoading) TextSecondary.copy(alpha = 0.4f) else TextSecondary,
                         modifier = Modifier
@@ -117,7 +117,7 @@ fun RecommendScreen(nav: NavHostController) {
                         action = {
                             PlaylistCollectButton(pl.subscribed) {
                                 scope.launch {
-                                    val ok = NcmApi.subscribePlaylist(pl.id)
+                                    val ok = MusicGateway.subPlaylist(pl.id, true)
                                     if (ok) {
                                         playlists = playlists.map {
                                             if (it.id == pl.id) it.copy(subscribed = true) else it
@@ -139,7 +139,7 @@ fun RecommendScreen(nav: NavHostController) {
             item(key = "song_header") {
                 PlaylistSectionHeader("推荐新歌", songs.size) {
                     Icon(
-                        NcmIcons.Refresh,
+                        AppIcons.Refresh,
                         contentDescription = "换一批歌曲",
                         tint = if (songsLoading) TextSecondary.copy(alpha = 0.4f) else TextSecondary,
                         modifier = Modifier

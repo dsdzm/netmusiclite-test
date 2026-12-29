@@ -25,43 +25,30 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.netmusiclite.ui.theme.Accent
+import com.netmusiclite.ui.theme.PlayTextPrimary
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/**
- * 播放页右缘进度弧（2026-09-06 由整圈环改为官方手表版样式，几何逐像素对齐截图）：
- * - 轨道 = 以 3 点钟为中心的 53° 弧（−26.5°..+26.5°，0°=3 点钟、正角向下），
- *   中线半径 0.914R（官方 218px 基础上按 2026-09-06 要求左移 5px）、线宽 6dp（官方 8px + 4px）、圆头
- * - 已播段（Accent）锚在弧的下端（+26.5°），随进度逆时针向上生长
- * - progress 用 provider 在绘制期读取：500ms 进度 tick 只重绘弧线，播放页零重组
- *
- * W5 流畅度（2026-09-24）：Canvas 条带化（同 CircularSideProgress 方案）——
- * 弧带只占右缘约 24dp 宽，进度 tick / 拖动 seek 的失效重录范围从全屏缩到条带；
- * seek 手势层独立全屏（判定区域 ±48° 超出弧带，不能跟着裁）。
- *
- * seek 手势（防误触，手动指针仲裁，不依赖 tap 跳进度）：
- * 1. 起始点必须落在弧带（半径 0.83R~1.10R 且角度 −48°..+48°）——同时避开三键区
- *    Prev/Next 按钮（按钮最远角 r≈189px < 0.83R=193px）
- * 2. ★ 手势跑在 Initial 通道（先于页面级 Main 通道手势）：弧带内纵向趋势的位移
- *    在 Initial 即消费，页面下滑进评论页的手感检测看到已消费自动放弃；
- *    横向趋势不消费——左滑歌词/右滑返回不受影响（方案与 rotaryList 滚轮通道同款，真机已验证）
- * 3. 累计位移过 slop 且仍纵向主导 → 接管 seek；拖拽中角度→进度映射，震动分级反馈
- */
-
-/** 弧段半跨角（度）：总弧 53°，中心线在 3 点钟方向 */
+ 
 private const val ARC_HALF_SPAN_DEG = 26.5f
 
-/** 弧带拖拽判定角（比轨道略宽，±48°） */
+ 
 private const val ARC_DRAG_ZONE_DEG = 48f
 
-/** 中线半径系数：官方 218px 左移 5px = 213px / 233px 屏幕半径 ≈ 0.914 */
+ 
 private const val ARC_RADIUS_FACTOR = 0.914f
 
-/** 弧带判定内径系数：0.83R=193px，排除 Prev/Next 按钮（最远角 r≈189px） */
+ 
 private const val ARC_BAND_INNER = 0.83f
+
+ 
+private const val LINE_ZONE_INSET = 0.17f
+
+ 
+private const val LINE_ZONE_HALF_Y = 0.817f
 
 @Composable
 fun EdgeProgressRing(
@@ -79,10 +66,16 @@ fun EdgeProgressRing(
         val screenH = with(density) { maxHeight.toPx() }
         val r = minOf(screenW, screenH) / 2f * ARC_RADIUS_FACTOR
         val stroke = with(density) { 6.dp.toPx() }
+        val square = !isRoundScreen()
         // 弧段（-26.5°..+26.5°）包围盒：宽 = r(1-cos26.5°)+2·stroke，高 = 2·r·sin26.5°+2·stroke
         val halfSweep = Math.toRadians(ARC_HALF_SPAN_DEG.toDouble())
-        val bandWpx = r * (1f - cos(halfSweep).toFloat()) + stroke * 2f
-        val bandHpx = 2f * r * sin(halfSweep).toFloat() + stroke * 2f
+        // 方屏直条：中线距右缘 (1−0.914)R；长度 = 弦长 2·0.914R·sin26.5°（两端与弧端点 y 对齐）
+        val lineMargin = (1f - ARC_RADIUS_FACTOR) * r
+        val lineSpan = 2f * r * sin(halfSweep).toFloat()
+        val bandWpx = if (square) lineMargin + stroke else r * (1f - cos(halfSweep).toFloat()) + stroke * 2f
+        val bandHpx = if (square) lineSpan + stroke else 2f * r * sin(halfSweep).toFloat() + stroke * 2f
+        // 轨道色在组合期读取（draw 作用域内不能读 @Composable getter）：作用域外 = 原 TextPrimary
+        val trackColor = PlayTextPrimary.copy(alpha = 0.17f)
 
         // 弧带 Canvas：右缘条带，圆心 = 屏幕中心（圆心在条带左侧外部，drawArc 只画出弧段）
         Canvas(
@@ -92,33 +85,44 @@ fun EdgeProgressRing(
                 .height(with(density) { bandHpx.toDp() }),
         ) {
             val p = (if (dragging) dragProgress else progress()).coerceIn(0f, 1f)
-            // 条带内圆心：条带右缘贴屏右缘、垂直居中
-            val cX = bandWpx - screenW / 2f
-            val cY = bandHpx / 2f
-            val tl = Offset(cX - r, cY - r)
-            // 轨道：−26.5°..+26.5° 全弧灰
-            drawArc(
-                // 轨道：跟随主题的弱色（深色主题→白 17%，浅色主题→黑 17%）
-                com.netmusiclite.ui.theme.TextPrimary.copy(alpha = 0.17f),
-                startAngle = -ARC_HALF_SPAN_DEG, sweepAngle = ARC_HALF_SPAN_DEG * 2f, useCenter = false,
-                topLeft = tl, size = Size(r * 2, r * 2),
-                style = Stroke(stroke, cap = StrokeCap.Round),
-            )
-            // 已播：锚在下端(+26.5°)向上生长；start = 26.5° − 53°·p
-            drawArc(
-                accent,
-                startAngle = ARC_HALF_SPAN_DEG - ARC_HALF_SPAN_DEG * 2f * p,
-                sweepAngle = ARC_HALF_SPAN_DEG * 2f * p, useCenter = false,
-                topLeft = tl, size = Size(r * 2, r * 2),
-                style = Stroke(stroke, cap = StrokeCap.Round),
-            )
+            if (square) {
+                // 方屏直条：竖直线（圆头），进度锚下端向上生长
+                val x = bandWpx - lineMargin
+                val top = stroke / 2f
+                val bottom = top + lineSpan
+                drawLine(trackColor, Offset(x, top), Offset(x, bottom), stroke, StrokeCap.Round)
+                if (p > 0f) {
+                    drawLine(accent, Offset(x, bottom - lineSpan * p), Offset(x, bottom), stroke, StrokeCap.Round)
+                }
+            } else {
+                // 条带内圆心：条带右缘贴屏右缘、垂直居中
+                val cX = bandWpx - screenW / 2f
+                val cY = bandHpx / 2f
+                val tl = Offset(cX - r, cY - r)
+                // 轨道：−26.5°..+26.5° 全弧灰
+                drawArc(
+                    // 轨道：跟随主题的弱色（深色主题→白 17%，浅色主题→黑 17%）
+                    trackColor,
+                    startAngle = -ARC_HALF_SPAN_DEG, sweepAngle = ARC_HALF_SPAN_DEG * 2f, useCenter = false,
+                    topLeft = tl, size = Size(r * 2, r * 2),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+                // 已播：锚在下端(+26.5°)向上生长；start = 26.5° − 53°·p
+                drawArc(
+                    accent,
+                    startAngle = ARC_HALF_SPAN_DEG - ARC_HALF_SPAN_DEG * 2f * p,
+                    sweepAngle = ARC_HALF_SPAN_DEG * 2f * p, useCenter = false,
+                    topLeft = tl, size = Size(r * 2, r * 2),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+            }
         }
 
         // seek 手势层：全屏（判定区 ±48° 超出弧带宽度），坐标以全屏为基准（与旧全屏 Canvas 一致）
         Box(
             Modifier
                 .matchParentSize()
-                .pointerInput(onSeek) {
+                .pointerInput(onSeek, square) {
                     if (onSeek == null) {
                         return@pointerInput
                     }
@@ -127,12 +131,21 @@ fun EdgeProgressRing(
                         val downPos = down.position
                         var engaged = false
                         var decided = false
-                        var dragProgressLocal = progressAt(downPos, size)
+                        // 方屏：y 线性映射；圆屏：弧上角度映射
+                        fun progAt(pos: Offset): Float =
+                            if (square) progressAtStraight(pos, size) else progressAt(pos, size)
+                        var dragProgressLocal = progAt(downPos)
                         val slop = viewConfiguration.touchSlop.toFloat()
                         val band = minOf(size.width, size.height) / 2f
-                        val inBand = dist(downPos, size) >= band * ARC_BAND_INNER &&
-                            dist(downPos, size) <= band * 1.10f &&
-                            abs(angleDeg(downPos, size)) <= ARC_DRAG_ZONE_DEG
+                        val inBand = if (square) {
+                            // 直条判定：右缘竖条带（内缘 0.17R、纵向 ±0.817R，直线化自弧带 0.83R~1.10R、±48°）
+                            downPos.x >= size.width - band * LINE_ZONE_INSET &&
+                                abs(downPos.y - size.height / 2f) <= band * LINE_ZONE_HALF_Y
+                        } else {
+                            dist(downPos, size) >= band * ARC_BAND_INNER &&
+                                dist(downPos, size) <= band * 1.10f &&
+                                abs(angleDeg(downPos, size)) <= ARC_DRAG_ZONE_DEG
+                        }
                         var lastSeekMs = 0L
                         var lastSeekP = -1f
                         while (true) {
@@ -151,7 +164,7 @@ fun EdgeProgressRing(
                                     break
                                 }
                                 change.consume()
-                                val p = progressAt(change.position, size)
+                                val p = progAt(change.position)
                                 val now = System.currentTimeMillis()
                                 if (abs(p - dragProgressLocal) > 0.006f) {
                                     dragProgressLocal = p
@@ -179,7 +192,7 @@ fun EdgeProgressRing(
                                             decided = true
                                             engaged = true
                                             dragging = true
-                                            dragProgressLocal = progressAt(change.position, size)
+                                            dragProgressLocal = progAt(change.position)
                                             dragProgress = dragProgressLocal
                                         } else {
                                             decided = true
@@ -200,10 +213,18 @@ private fun dist(p: Offset, s: androidx.compose.ui.unit.IntSize): Float {
     return sqrt(dx * dx + dy * dy)
 }
 
-/** 0°=3 点钟、正角向下（与 drawArc 角度口径一致） */
+ 
 private fun angleDeg(p: Offset, s: androidx.compose.ui.unit.IntSize): Float =
     Math.toDegrees(atan2(p.y - s.height / 2f, p.x - s.width / 2f).toDouble()).toFloat()
 
-/** 弧上角度 → 进度：下端(+26.5°)=0，上端(−26.5°)=1 */
+ 
 private fun progressAt(p: Offset, s: androidx.compose.ui.unit.IntSize): Float =
     ((ARC_HALF_SPAN_DEG - angleDeg(p, s)) / (ARC_HALF_SPAN_DEG * 2f)).coerceIn(0f, 1f)
+
+ 
+private fun progressAtStraight(p: Offset, s: androidx.compose.ui.unit.IntSize): Float {
+    val r = minOf(s.width, s.height) / 2f * ARC_RADIUS_FACTOR
+    val span = 2f * r * sin(Math.toRadians(ARC_HALF_SPAN_DEG.toDouble())).toFloat()
+    val bottom = s.height / 2f + span / 2f
+    return ((bottom - p.y) / span).coerceIn(0f, 1f)
+}

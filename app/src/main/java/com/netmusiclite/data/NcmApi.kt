@@ -14,12 +14,18 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+internal fun searchHasMore(explicit: Boolean?, total: Int, offset: Int, count: Int, limit: Int): Boolean =
+    count > 0 && (explicit == true || if (total > 0) offset + count < total else count >= limit)
+
 /**
  * 网易云接口层。加密/路径均来自 ncm_decompile 已验证规格。
  * weapi: https://music.163.com/weapi/<去/api路径>
  * eapi:  https://interface.music.163.com/eapi/<去/api路径>
  */
 object NcmApi {
+    /** Reuse the existing transport for gateway endpoints introduced upstream. */
+    internal suspend fun request(path: String, data: JSONObject = JSONObject()): JSONObject =
+        withContext(Dispatchers.IO) { we(path.removePrefix("/api"), data, pcLogin = true) }
     private const val UA =
         "Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
     private const val WE = "https://music.163.com/weapi"
@@ -34,7 +40,6 @@ object NcmApi {
         .build()
 
     private var lastError: String? = null
-    private var lastSetCookie: String? = null
     fun error(): String? = lastError
     private const val DEBUG_LOG = false // release 置 false，减少请求路径上的日志 I/O
 
@@ -51,6 +56,9 @@ object NcmApi {
         pcLogin: Boolean = false,
         cookieOs: String? = null,
         extraCookie: String? = null,
+        accountToken: String? = SessionStore.authToken,
+        tokenHint: String? = SessionStore.tokenHint,
+        onLoginResponse: ((String) -> Unit)? = null,
     ): JSONObject =
         try {
             val b = Request.Builder().url(url)
@@ -64,9 +72,9 @@ object NcmApi {
                             cookieOs != null -> append("os=$cookieOs; ") // 听歌打卡/发送歌曲按客户端口径
                             pcLogin -> append("os=pc; appver=9.5.70; ")
                         }
-                        SessionStore.musicU?.let { append("MUSIC_U=$it") }
+                        accountToken?.let { append("MUSIC_U=$it") }
                         // 写操作（点赞/评论）服务端会校验 __csrf，登录回包已落盘
-                        SessionStore.csrf?.let { append("; __csrf=$it") }
+                        tokenHint?.let { append("; __csrf=$it") }
                         extraCookie?.let { append("; $it") }
                     }.trimEnd(' ', ';')
                     if (cookie.isNotEmpty()) header("Cookie", cookie)
@@ -75,14 +83,16 @@ object NcmApi {
                 .build()
             http.newCall(b).execute().use { resp ->
                 val text = resp.body?.string() ?: "{}"
-                lastSetCookie = resp.headers("Set-Cookie").joinToString("; ")
+                val responseCookies = resp.headers("Set-Cookie").joinToString("; ")
                 // `__csrf`（写接口的 checkToken）会随**任意** music.163.com 响应重新下发，
                 // 不必只在登录时抓：见到就落盘。这样「登录后才加上 csrf 抓取」的老会话
                 // 能在下一次请求后自愈，用户不用被逼着重新扫码登录。
-                lastSetCookie?.let { sc ->
-                    csrfFrom(sc)?.takeIf { it != SessionStore.csrf }?.let { SessionStore.csrf = it }
+                if (onLoginResponse != null) {
+                    onLoginResponse(responseCookies)
+                } else if (accountToken != null && accountToken == SessionStore.authToken) {
+                    csrfFrom(responseCookies)?.takeIf { it != SessionStore.csrf }?.let { SessionStore.csrf = it }
                 }
-                if (DEBUG_LOG) android.util.Log.d("NcmApi", "$url -> HTTP ${resp.code} ${text.take(220)} SC=${lastSetCookie?.take(120)}")
+                if (DEBUG_LOG) android.util.Log.d("NcmApi", "$url -> HTTP ${resp.code}")
                 JSONObject(text)
             }
         } catch (e: Exception) {
@@ -166,7 +176,9 @@ object NcmApi {
             val o = arr.optJSONObject(i) ?: continue
             val id = o.optLong("id")
             if (id <= 0L) continue
-            m[id] = o.optInt("st", 0) >= 0 && o.optInt("pl", 0) > 0
+            val status = if (o.has("st")) o.optInt("st") else null
+            val bitrate = if (o.has("pl")) o.optInt("pl") else null
+            songAvailability(status, bitrate)?.let { m[id] = it }
         }
         return m
     }
@@ -200,6 +212,10 @@ object NcmApi {
             ?: o.optString("picUrl").takeIf { it.isNotEmpty() },
         // 别名/译名（跨语言搜索的数据来源），四个字段名都收，见 ALIAS_KEYS
         aliases = parseAliases(o),
+        available = o.optJSONObject("privilege")?.let { p ->
+            songAvailability(if (p.has("st")) p.optInt("st") else null,
+                if (p.has("pl")) p.optInt("pl") else null)
+        },
     )
 
     private fun songs(arr: JSONArray?): List<Song> {
@@ -224,11 +240,15 @@ object NcmApi {
     data class QrPoll(val code: Int, val cookie: String?)
 
     suspend fun qrPoll(key: String): QrPoll = withContext(Dispatchers.IO) {
-        val j = we("/login/qrcode/client/login", JSONObject().put("key", key).put("type", 1), pcLogin = true)
+        var headerCookie: String? = null
+        val j = post(
+            WE + "/login/qrcode/client/login",
+            NcmCrypto.weapi(JSONObject().put("key", key).put("type", 1)), pcLogin = true,
+            onLoginResponse = { headerCookie = it },
+        )
         // 803 的 MUSIC_U 通常在 Set-Cookie 响应头而非 body；
         // 且 __csrf（写操作 checkToken）多数只在头里 → 两处合并后再解析
         val bodyCookie = j.optString("cookie").takeIf { it.isNotEmpty() }
-        val headerCookie = lastSetCookie?.takeIf { it.contains("MUSIC_U=") }
         val merged = listOfNotNull(bodyCookie, headerCookie).joinToString("; ").ifEmpty { null }
         QrPoll(j.optInt("code"), merged)
     }
@@ -547,6 +567,14 @@ object NcmApi {
         if (ok(j)) j.optJSONObject("profile") else null
     }
 
+    /** Validate a scanned account without replacing the active account while the request is pending. */
+    suspend fun scannedProfile(token: String, hint: String?): JSONObject? = withContext(Dispatchers.IO) {
+        val path = "/api/nuser/account/get"
+        val j = post(EA + path.removePrefix("/api"), NcmCrypto.eapi(path, JSONObject()),
+            pcLogin = true, accountToken = token, tokenHint = hint)
+        if (ok(j)) j.optJSONObject("profile")?.takeIf { it.optLong("userId") > 0 } else null
+    }
+
     /**
      * 登录态 uid 自愈：扫码登录时 account() 恰好失败 / 多账号档位缺 id，uid 会以 0 落盘——
      * 之后 /play/record 的云端听歌数据全部静默为空，歌曲百科只能退显「本机播放」、
@@ -639,9 +667,8 @@ object NcmApi {
         SearchResult(
             songList, artists, albums,
             // hasMore 三级兜底，详见 SearchResult 注释：服务端字段不可靠，按 songCount 自算
-            hasMore = songsRes?.optBoolean("hasMore", false) == true ||
-                if (total > 0) offset + songList.size < total
-                else songList.size >= limit,
+            hasMore = searchHasMore(songsRes?.takeIf { it.has("hasMore") }?.optBoolean("hasMore"),
+                total, offset, songList.size, limit),
             total = total,
         )
     }
@@ -787,7 +814,7 @@ object NcmApi {
     }
 
     /** 歌词：返回 (原文lrc, 翻译tlyric)，翻译可能为 null */
-    data class LyricBundle(val lrc: String?, val trans: String?, val roma: String?)
+    data class LyricBundle(val lrc: String?, val trans: String?, val roma: String?, val yrc: String? = null)
 
     /** 歌词一次请求带三路：lrc 原文 / tlyric 翻译 / romalrc 罗马音 */
     suspend fun lyricV1(id: Long): LyricBundle = withContext(Dispatchers.IO) {
@@ -799,6 +826,7 @@ object NcmApi {
             j.optJSONObject("lrc")?.optString("lyric")?.takeIf { it.isNotEmpty() },
             j.optJSONObject("tlyric")?.optString("lyric")?.takeIf { it.isNotEmpty() },
             j.optJSONObject("romalrc")?.optString("lyric")?.takeIf { it.isNotEmpty() },
+            j.optJSONObject("yrc")?.optString("lyric")?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -816,6 +844,12 @@ object NcmApi {
             avatarUrl = p.optString("avatarUrl").takeIf { it.isNotEmpty() },
             listenSongs = j.optLong("listenSongs", 0),
             level = j.optInt("level", 0),
+            follows = p.optInt("follows"),
+            followeds = p.optInt("followeds"),
+            playlistCount = p.optInt("playlistCount"),
+            eventCount = p.optInt("eventCount"),
+            signature = p.optString("signature").takeIf { it.isNotBlank() },
+            backgroundUrl = p.optString("backgroundUrl").takeIf { it.isNotBlank() },
         )
     }
 
@@ -1315,14 +1349,18 @@ object NcmApi {
         val p = j.optJSONObject("playlist") ?: return@withContext null
         val item = PlaylistItem(p.optLong("id"), p.optString("name"), p.optString("coverImgUrl"),
             p.optInt("trackCount"), p.optLong("playCount"),
-            p.optJSONObject("creator")?.optLong("userId") == SessionStore.uid)
+            p.optJSONObject("creator")?.optLong("userId") == SessionStore.uid,
+            specialType = p.optInt("specialType"), subscribed = p.optBoolean("subscribed"),
+            creatorName = p.optJSONObject("creator")?.optString("nickname"))
         val tracks = songs(p.optJSONArray("tracks")).toMutableList()
         val trackIds = p.optJSONArray("trackIds")?.let { a -> (0 until a.length()).map { a.optJSONObject(it)?.optLong("id") ?: 0L } } ?: emptyList()
         val missing = trackIds.filter { id -> tracks.none { it.id == id } }
         if (missing.isNotEmpty()) tracks += songDetail(missing)
         // privileges 与 trackIds 等长，覆盖整个歌单（含只出现在 trackIds 里的曲目）
         val priv = j.optJSONArray("privileges") ?: p.optJSONArray("privileges")
-        item to tracks.withPrivilege(priv)
+        val byId = tracks.associateBy { it.id }
+        val ordered = if (trackIds.isEmpty()) tracks else trackIds.mapNotNull { byId[it] }
+        item to ordered.withPrivilege(priv)
     }
 
     suspend fun createPlaylist(name: String): Long? = withContext(Dispatchers.IO) {
@@ -1520,6 +1558,7 @@ object NcmApi {
                 lastText = previewOf(u).replace('\n', ' '),
                 timeMs = u.optLong("lastMsgTime"),
                 unread = u.optInt("newMsgCount"),
+                isArtist = peer?.optInt("userType") == 4 || peer?.optJSONObject("artist") != null,
             )
         }.sortedByDescending { it.timeMs }
     }
@@ -2990,7 +3029,7 @@ object NcmApi {
      * total 是**楼层数的唯一可靠来源** —— 主评论列表接口不下发 replyCount（2026-10-01 实测），
      * UI 拿到它后回填，才能显示「N 条回复」。
      */
-    data class CommentReplies(val total: Int, val items: List<CommentItem>)
+    data class CommentReplies(val total: Int, val items: List<CommentItem>, val nextTime: Long = 0L)
 
     suspend fun commentReplies(
         threadId: String,
@@ -3013,7 +3052,8 @@ object NcmApi {
         val arr = d?.optJSONArray("comments") ?: j.optJSONArray("comments")
             ?: return@withContext CommentReplies(0, emptyList())
         val items = parseCommentArray(arr)
-        CommentReplies(d?.optInt("totalCount", items.size) ?: items.size, items)
+        CommentReplies(d?.optInt("totalCount", items.size) ?: items.size, items,
+            arr.optJSONObject(arr.length() - 1)?.optLong("time") ?: 0L)
     }
 
     /**

@@ -13,7 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
-import com.netmusiclite.data.NcmApi
+import com.netmusiclite.data.MusicGateway
 import com.netmusiclite.data.PlaylistItem
 import com.netmusiclite.data.ToplistItem
 import com.netmusiclite.ui.components.CenterHint
@@ -38,7 +38,7 @@ fun ToplistScreen(nav: NavHostController) {
     var failed by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        val list = runCatching { NcmApi.toplist() }.getOrDefault(emptyList())
+        val list = runCatching { MusicGateway.toplists() }.getOrDefault(emptyList())
         items = list
         failed = list.isEmpty()
         loading = false
